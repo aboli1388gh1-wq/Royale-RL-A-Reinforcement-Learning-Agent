@@ -14,6 +14,8 @@ instead of presenting a constant action as a decision.
 """
 from __future__ import annotations
 
+import random
+
 import numpy as np
 
 from .agent_logic import ACTION_DIM, GRID_SIZE, STATE_DIM, flatten_state, PLACEMENT_GRID
@@ -78,10 +80,13 @@ def audit_policy(model, samples: int = 40, seed: int = 0) -> dict:
     static = max_logit_delta == 0.0
     constant_action = len(actions) == 1
 
-    verdict = "responsive" if not static and not constant_action else (
-        "state-independent: every tested state selects the same action and the "
-        "output logits do not change at all"
-    )
+    if static:
+        verdict = "state-independent: output logits do not change for the tested state probes"
+    elif constant_action:
+        verdict = ("state-sensitive logits, but the same top action wins every tested probe; "
+                   "the selected policy is still effectively constant")
+    else:
+        verdict = "state-sensitive logits and top action changes across tested probes"
 
     return {
         "samples": samples,
@@ -94,6 +99,50 @@ def audit_policy(model, samples: int = 40, seed: int = 0) -> dict:
         "always_selects_decoded": decode_index(selected),
         "probes": probes,
         "verdict": verdict,
+    }
+
+
+def audit_constant_action_fallback(samples: int = 500, seed: int = 0) -> dict:
+    """Compare legality/diversity on synthetic states, not gameplay outcomes.
+
+    The legacy baseline is the audited constant raw index 712. The fallback is
+    the production state-aware cycle/defense policy. This can show whether the
+    fallback makes more legal, state-conditioned proposals; it cannot estimate
+    match strength or win rate.
+    """
+    from .agent_logic import decode_action
+    from .legacy_learning import heuristic_legal_action
+
+    rng = random.Random(seed)
+    cards = list(config.CARD_COSTS)
+    baseline_legal = fallback_legal = 0
+    baseline_actions, fallback_actions = set(), set()
+    reasons: dict[str, int] = {}
+    for _ in range(max(1, int(samples))):
+        hand = rng.sample(cards, 4)
+        state = {"hand": hand, "elixir": rng.uniform(0, 10), "enemies": []}
+        if rng.random() < 0.5:
+            x, y = rng.uniform(250, 400), rng.uniform(130, 758)
+            state["enemies"] = [{"box": [x - 20, y - 20, x + 20, y + 20],
+                                 "confidence": 0.8}]
+        baseline = decode_action(712, state)
+        fallback = heuristic_legal_action(state)
+        if baseline is not None:
+            baseline_legal += 1
+            baseline_actions.add((baseline["card_slot"], baseline["grid_index"]))
+        if fallback is not None:
+            fallback_legal += 1
+            fallback_actions.add(fallback["raw_index"])
+            reason = fallback["policy_reason"]
+            reasons[reason] = reasons.get(reason, 0) + 1
+    return {
+        "states": max(1, int(samples)),
+        "baseline": {"raw_index": 712, "legal_count": baseline_legal,
+                     "distinct_actions": len(baseline_actions)},
+        "heuristic_fallback": {"legal_count": fallback_legal,
+                               "distinct_actions": len(fallback_actions),
+                               "reasons": reasons},
+        "metric_scope": "synthetic legality/diversity only; no gameplay or win-rate evidence",
     }
 
 

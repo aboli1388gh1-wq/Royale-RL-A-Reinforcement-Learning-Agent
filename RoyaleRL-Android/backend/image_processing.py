@@ -508,7 +508,8 @@ class FrameProcessor:
         state["window"] = window
         return state
 
-    def complete_decision_cycle(self, frame: Image.Image, *, record_experience: bool = True) -> tuple[dict, dict | None]:
+    def complete_decision_cycle(self, frame: Image.Image, *, record_experience: bool = True,
+                                previous_action_applied: bool = True) -> tuple[dict, dict | None]:
         from .agent_logic import infer_action
 
         if self.agent_runtime is None:
@@ -528,7 +529,8 @@ class FrameProcessor:
                 self.last_decision_at = now
                 state["decision_status"] = "action_selected" if action is not None else "no_legal_action"
                 completed_episode = self.episode_recorder.observe(
-                    state, action if record_experience else None
+                    state, action if record_experience else None,
+                    previous_action_applied=previous_action_applied,
                 )
             else:
                 action = None
@@ -537,7 +539,9 @@ class FrameProcessor:
             action = None
             state["decision_status"] = "not_in_battle"
             self.last_decision_at = None
-            completed_episode = self.episode_recorder.observe(state, None)
+            completed_episode = self.episode_recorder.observe(
+                state, None, previous_action_applied=previous_action_applied
+            )
         if completed_episode is not None:
             if self.learner is not None:
                 learning = self.learner.learn_from_game(completed_episode)

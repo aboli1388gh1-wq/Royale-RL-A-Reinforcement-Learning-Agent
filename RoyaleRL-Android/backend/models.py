@@ -1,8 +1,10 @@
 """Strict CPU-only loaders for the repository's unchanged state-dict weights.
 
-The DecisionTransformer module is intentionally structurally identical to the
-legacy implementation.  This module avoids importing its training replay buffer
-(which eagerly reserves hundreds of MB) during Android inference.
+Parameter names/shapes remain checkpoint-compatible with the legacy model, while
+attention uses the intended batch-first causal sequence semantics. This corrects
+a legacy train/inference mismatch: MultiheadAttention defaulted to sequence-first
+although callers supplied batch-first tensors. This module avoids importing the
+legacy training replay buffer (which eagerly reserves hundreds of MB).
 """
 from __future__ import annotations
 
@@ -42,13 +44,23 @@ def build_decision_transformer():
     class Block(nn.Module):
         def __init__(self, h_dim, n_heads, drop_p):
             super().__init__()
-            self.attn = nn.MultiheadAttention(h_dim, n_heads)
+            # Inputs are batch-first throughout this port. The legacy module
+            # omitted batch_first=True, which made a batch of one become a
+            # one-token sequence and prevented attention across state/action/reward.
+            self.attn = nn.MultiheadAttention(h_dim, n_heads, batch_first=True)
             self.ff = nn.Sequential(nn.Linear(h_dim, 4 * h_dim), nn.GELU(),
                                     nn.Linear(4 * h_dim, h_dim), nn.Dropout(drop_p))
             self.ln1, self.ln2 = nn.LayerNorm(h_dim), nn.LayerNorm(h_dim)
 
         def forward(self, x):
-            x = x + self.attn(x, x, x)[0]
+            # Token order is state_t, previous_action_t, reward_t. Causal attention
+            # prevents the action prediction from reading future states/rewards.
+            token_count = x.shape[1]
+            causal_mask = torch.triu(
+                torch.ones((token_count, token_count), dtype=torch.bool, device=x.device),
+                diagonal=1,
+            )
+            x = x + self.attn(x, x, x, attn_mask=causal_mask, need_weights=False)[0]
             x = self.ln1(x)
             x = x + self.ff(x)
             return self.ln2(x)

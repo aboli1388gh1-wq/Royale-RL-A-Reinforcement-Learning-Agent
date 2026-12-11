@@ -73,6 +73,10 @@ public class TapAccessibilityService extends AccessibilityService {
     }
 
     static boolean tap(int x, int y) {
+        return tap(x, y, null);
+    }
+
+    static boolean tap(int x, int y, AccessibilityService.GestureResultCallback callback) {
         TapAccessibilityService service = activeService;
         if (service == null) return false;
         Path path = new Path();
@@ -81,7 +85,7 @@ public class TapAccessibilityService extends AccessibilityService {
             .addStroke(new GestureDescription.StrokeDescription(path, 0, TAP_DURATION_MS))
             .build();
         try {
-            return service.dispatchGesture(gesture, null, null);
+            return service.dispatchGesture(gesture, callback, null);
         } catch (Exception e) {
             Log.e(TAG, "dispatchGesture failed: " + e);
             return false;

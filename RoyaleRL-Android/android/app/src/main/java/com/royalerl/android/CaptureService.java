@@ -1,5 +1,6 @@
 package com.royalerl.android;
 
+import android.accessibilityservice.AccessibilityService;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -70,6 +71,7 @@ public class CaptureService extends Service {
     private volatile boolean stopped;
     private volatile int port = MainActivity.DEFAULT_PORT;
     private volatile boolean allowTap = true;
+    private volatile String lastActionTapResult = "none";
     private volatile long lastSentAt;
     private volatile long framesSent;
     private volatile long frameErrors;
@@ -98,6 +100,7 @@ public class CaptureService extends Service {
 
         port = intent.getIntExtra(EXTRA_PORT, MainActivity.DEFAULT_PORT);
         allowTap = intent.getBooleanExtra(EXTRA_ALLOW_TAP, true);
+        lastActionTapResult = "none";
         int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
         // The single-argument overload is deprecated on API 33+ but still returns
         // the value, and it is the only variant that exists on minSdk 26. Using it
@@ -184,8 +187,9 @@ public class CaptureService extends Service {
             byte[] jpeg = out.toByteArray();
 
             long startedAt = System.currentTimeMillis();
+            boolean tapAllowed = allowTap && TapAccessibilityService.isReady();
             byte[] body = Backend.postFrame(
-                port, jpeg, READ_TIMEOUT_MS, allowTap && TapAccessibilityService.isReady());
+                port, jpeg, READ_TIMEOUT_MS, tapAllowed, lastActionTapResult);
             long latency = System.currentTimeMillis() - startedAt;
             framesSent++;
             JSONObject response = new JSONObject(new String(body, "UTF-8"));
@@ -200,10 +204,11 @@ public class CaptureService extends Service {
                     + " slot=" + action.optInt("card_slot", -1)
                     + " grid=" + action.optInt("grid_index", -1)
                     + " elixir=" + action.optDouble("elixir", 0.0));
-                if (allowTap) {
+                if (tapAllowed) {
+                    lastActionTapResult = "pending";
                     performAction(action, acquired.getWidth(), acquired.getHeight(), windowBox);
                 } else {
-                    log("Tap suppressed: automatic taps are disabled in the app");
+                    log("Tap suppressed: automatic taps are disabled or Accessibility is unavailable");
                 }
             }
         } catch (Exception e) {
@@ -248,10 +253,12 @@ public class CaptureService extends Service {
         JSONArray position = action.optJSONArray("position");
         if (slot < 0 || slot > 3 || position == null || position.length() < 2) {
             log("Tap skipped: backend action had no usable slot/position");
+            lastActionTapResult = "failed";
             return;
         }
         if (!TapAccessibilityService.isReady()) {
             log("Decision not tapped: enable the RoyaleRL tap Accessibility service");
+            lastActionTapResult = "failed";
             return;
         }
         int[] card = CARD_BOXES[slot];
@@ -266,18 +273,46 @@ public class CaptureService extends Service {
         if (cardX < 0 || cardX >= screenWidth || cardY < 0 || cardY >= screenHeight
             || targetX < 0 || targetX >= screenWidth || targetY < 0 || targetY >= screenHeight) {
             log("Tap refused: coordinates outside the captured screen");
+            lastActionTapResult = "failed";
             return;
         }
-        if (!TapAccessibilityService.tap(cardX, cardY)) {
+
+        logcat("dispatching tap slot=" + slot + " (" + cardX + "," + cardY
+            + ") -> (" + targetX + "," + targetY + ")");
+        boolean accepted = TapAccessibilityService.tap(cardX, cardY,
+            new AccessibilityService.GestureResultCallback() {
+                @Override public void onCompleted(android.accessibilityservice.GestureDescription gesture) {
+                    new Handler(getMainLooper()).postDelayed(() -> {
+                        if (stopped) {
+                            lastActionTapResult = "failed";
+                            return;
+                        }
+                        boolean targetAccepted = TapAccessibilityService.tap(targetX, targetY,
+                            new AccessibilityService.GestureResultCallback() {
+                                @Override public void onCompleted(android.accessibilityservice.GestureDescription placed) {
+                                    lastActionTapResult = "success";
+                                    logcat("card and placement gestures completed");
+                                }
+                                @Override public void onCancelled(android.accessibilityservice.GestureDescription placed) {
+                                    lastActionTapResult = "failed";
+                                    log("Placement gesture was cancelled");
+                                }
+                            });
+                        if (!targetAccepted) {
+                            lastActionTapResult = "failed";
+                            log("Placement tap dispatch failed");
+                        }
+                    }, TAP_GAP_MS);
+                }
+                @Override public void onCancelled(android.accessibilityservice.GestureDescription gesture) {
+                    lastActionTapResult = "failed";
+                    log("Card gesture was cancelled");
+                }
+            });
+        if (!accepted) {
+            lastActionTapResult = "failed";
             log("Card tap dispatch failed");
-            return;
         }
-        logcat("tap slot=" + slot + " (" + cardX + "," + cardY + ") -> (" + targetX + "," + targetY + ")");
-        new Handler(getMainLooper()).postDelayed(() -> {
-            if (!stopped && !TapAccessibilityService.tap(targetX, targetY)) {
-                log("Placement tap dispatch failed");
-            }
-        }, TAP_GAP_MS);
     }
 
     private void logcat(String message) {

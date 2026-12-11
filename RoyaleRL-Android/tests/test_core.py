@@ -27,7 +27,7 @@ ANDROID = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ANDROID))
 
 from backend.compat import LEGACY_ROOT, legacy_config  # noqa: E402
-from backend.server import _parse_memavailable_mb  # noqa: E402
+from backend.server import _parse_action_result, _parse_memavailable_mb  # noqa: E402
 from backend.agent_logic import (  # noqa: E402
     ACTION_DIM, CARD_COUNT, GRID_SIZE, STATE_DIM, decode_action, flatten_state,
 )
@@ -82,6 +82,12 @@ def _battle_frame() -> Image.Image:
 
 
 class MemoryParsingTests(unittest.TestCase):
+    def test_tap_result_header_is_validated(self):
+        self.assertEqual(_parse_action_result("SUCCESS"), "success")
+        self.assertEqual(_parse_action_result("pending"), "pending")
+        self.assertEqual(_parse_action_result(None), "none")
+        self.assertEqual(_parse_action_result("unexpected"), "invalid")
+
     def test_uses_memavailable_in_mib(self):
         self.assertEqual(
             _parse_memavailable_mb(["MemTotal: 8192000 kB", "MemAvailable: 524288 kB"]),
@@ -317,11 +323,12 @@ class PolicyAuditTests(unittest.TestCase):
         print("\n  policy audit:", json.dumps(audit, indent=2))
         self.assertIn("verdict", audit)
         self.assertGreater(audit["samples"], 0)
-        # Report, do not hide: the shipped checkpoint selects one action for every
-        # state and its logits do not depend on the input at all.
-        self.assertTrue(audit["state_independent"])
-        self.assertEqual(audit["distinct_action_indices"], 1)
-        self.assertEqual(audit["max_logit_delta"], 0.0)
+        # The corrected batch-first attention makes logits state-sensitive. Keep
+        # constant top-action selection visible: sensitivity alone is not a good
+        # policy or evidence of improved match performance.
+        self.assertFalse(audit["state_independent"], audit["verdict"])
+        self.assertGreater(audit["max_logit_delta"], 0.0)
+        self.assertTrue(audit["constant_action"], audit["verdict"])
 
     def test_decode_action_validates_against_the_observed_hand(self):
         from backend.agent_logic import PLACEMENT_GRID
@@ -366,12 +373,43 @@ class LegacyLearningParityTests(unittest.TestCase):
         self.assertEqual(terminal_reward(1, 1), 0.0)
         self.assertIsNone(terminal_reward(None, 1))
 
+    def test_discounted_returns_weight_better_within_match_outcomes(self):
+        from backend.legacy_learning import discounted_return_weights
+        weights = discounted_return_weights([0.0, 0.0, 1.0])
+        self.assertEqual(len(weights), 3)
+        self.assertLess(weights[0], weights[1])
+        self.assertLess(weights[1], weights[2])
+        self.assertAlmostEqual(sum(weights) / len(weights), 1.0, places=6)
+        self.assertTrue(all(0.25 <= value <= 4.0 for value in weights))
+        self.assertEqual(discounted_return_weights([0.0, 0.0]), [1.0, 1.0])
+
+    def test_replay_windows_do_not_cross_episode_terminals(self):
+        from backend.legacy_learning import BoundedReplayBuffer
+        buffer = BoundedReplayBuffer(capacity=100, state_dim=1)
+        for index in range(12):
+            buffer.add([index], index, 0.0, [index + 1], done=(index == 5))
+        self.assertEqual(buffer.valid_sequence_starts(3), [0, 1, 2, 3, 6, 7, 8, 9])
+
+    def test_legacy_replay_without_episode_boundaries_is_discarded(self):
+        import numpy as np
+        from backend.legacy_learning import BoundedReplayBuffer
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "old.npz"
+            np.savez(path, states=np.ones((100, 2), dtype=np.float32),
+                     actions=np.zeros(100, dtype=np.int32),
+                     rewards=np.zeros(100, dtype=np.float32),
+                     next_states=np.ones((100, 2), dtype=np.float32),
+                     ptr=1, size=1, capacity=100, state_dim=2, epsilon=0.4)
+            buffer = BoundedReplayBuffer(capacity=100, state_dim=2, path=path)
+            self.assertEqual(buffer.size, 0)
+            self.assertEqual(buffer.epsilon, 1.0)
+
     def test_bounded_replay_round_trips_without_pickle(self):
         from backend.legacy_learning import BoundedReplayBuffer
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "replay.npz"
             buffer = BoundedReplayBuffer(capacity=100, state_dim=3, path=path)
-            buffer.add([1, 2, 3], 7, 0.25, [4, 5, 6])
+            buffer.add([1, 2, 3], 7, 0.25, [4, 5, 6], weight=2.5, done=True)
             buffer.epsilon = 0.42
             buffer.save()
             loaded = BoundedReplayBuffer(capacity=100, state_dim=3, path=path)
@@ -380,7 +418,109 @@ class LegacyLearningParityTests(unittest.TestCase):
             self.assertAlmostEqual(loaded.epsilon, 0.42)
             self.assertEqual(loaded.actions[0], 7)
             self.assertAlmostEqual(float(loaded.rewards[0]), 0.25)
+            self.assertAlmostEqual(float(loaded.weights[0]), 2.5)
+            self.assertTrue(bool(loaded.terminals[0]))
             self.assertEqual(loaded.states[0].tolist(), [1.0, 2.0, 3.0])
+
+    def test_diagnostic_uses_the_same_static_policy_fallback(self):
+        from backend.diagnostics import _DiagnosticPolicy
+        policy = _DiagnosticPolicy(None, {"constant_action": True})
+        action = policy.decide_action(
+            {"hand": ["giant", "knight", "arrows", "musketeer"],
+             "elixir": 4.0, "enemies": []},
+            runtime=None,
+        )
+        self.assertEqual(action["policy"], "heuristic_fallback")
+        self.assertEqual(action["card"], "knight")
+
+    def test_heuristic_fallback_cycles_and_defends_legally(self):
+        from backend.legacy_learning import heuristic_legal_action
+        hand = ["giant", "knight", "arrows", "musketeer"]
+        cycle = heuristic_legal_action({"hand": hand, "elixir": 4.0, "enemies": []})
+        self.assertEqual(cycle["card"], "knight")
+        self.assertEqual(cycle["policy_reason"], "cycle_lowest_cost")
+        heavy = heuristic_legal_action({"hand": hand, "elixir": 8.0, "enemies": []})
+        self.assertEqual(heavy["card"], "giant")
+        self.assertEqual(heavy["policy_reason"], "spend_near_elixir_cap")
+        push = heuristic_legal_action({"hand": hand, "elixir": 7.0, "enemies": []})
+        self.assertEqual(push["card"], "giant")
+        self.assertEqual(push["policy_reason"], "start_win_condition_push")
+        fast_push = heuristic_legal_action({
+            "hand": ["hog_rider", "knight", "arrows", "musketeer"],
+            "elixir": 6.0, "enemies": [],
+        })
+        self.assertEqual(fast_push["card"], "hog_rider")
+        self.assertLess(fast_push["position"][1], push["position"][1])
+        weak_left = heuristic_legal_action({
+            "hand": hand, "elixir": 4.0, "enemies": [],
+            "ocr_data": {"ptl": "1000", "ptr": "2200"},
+        })
+        weak_right = heuristic_legal_action({
+            "hand": hand, "elixir": 4.0, "enemies": [],
+            "ocr_data": {"ptl": "2200", "ptr": "1000"},
+        })
+        self.assertEqual(weak_left["target_lane"], "left")
+        self.assertEqual(weak_right["target_lane"], "right")
+        self.assertLess(weak_left["position"][0], weak_right["position"][0])
+        threat = heuristic_legal_action({
+            "hand": hand, "elixir": 4.0,
+            "enemies": [{"box": [315, 400, 345, 440], "confidence": 0.9}],
+        })
+        self.assertEqual(threat["card"], "knight")
+        self.assertEqual(threat["policy_reason"], "defend_visible_enemy")
+        tank = heuristic_legal_action({
+            "hand": ["knight", "inferno_tower", "cannon", "archers"],
+            "elixir": 5.0,
+            "enemies": [{"name": "Golem", "box": [315, 350, 355, 410],
+                         "confidence": 0.9}],
+        })
+        self.assertEqual(tank["card"], "inferno_tower")
+        self.assertEqual(tank["policy_reason"], "place_central_defensive_building")
+        air = heuristic_legal_action({
+            "hand": ["cannon", "musketeer", "knight", "arrows"],
+            "elixir": 4.0,
+            "enemies": [{"name": "Balloon", "box": [315, 350, 355, 410],
+                         "confidence": 0.9}],
+        })
+        self.assertEqual(air["card"], "musketeer")
+        self.assertEqual(air["policy_reason"], "counter_air_threat")
+        x, y = threat["position"]
+        min_x, min_y, max_x, max_y = legacy_config.ARENA_BBOX
+        self.assertGreaterEqual(x / 565, min_x)
+        self.assertLessEqual(x / 565, max_x)
+        self.assertGreater(y / 1007, 0.48)
+        self.assertLessEqual(y / 1007, max_y)
+        self.assertIsNone(heuristic_legal_action({"hand": ["giant"], "elixir": 2.0}))
+        # Do not cast a spell blindly; an area spell is considered only when
+        # multiple visible targets justify it, and aims at their cluster.
+        spells_only = {"hand": ["rocket", "arrows", "fireball", "freeze"],
+                       "elixir": 10.0, "enemies": []}
+        self.assertIsNone(heuristic_legal_action(spells_only))
+        group = {"hand": ["arrows", "rocket", "earthquake", "freeze"],
+                 "elixir": 6.0,
+                 "enemies": [
+                     {"box": [300, 180, 320, 210], "confidence": 0.8},
+                     {"box": [330, 190, 350, 220], "confidence": 0.8},
+                 ]}
+        clear = heuristic_legal_action(group)
+        self.assertEqual(clear["card"], "arrows")
+        self.assertEqual(clear["policy_reason"], "clear_visible_enemy_group")
+        self.assertLess(clear["position"][1] / 1007, 0.48)
+        dispersed = {**group, "enemies": [
+            {"box": [290, 180, 310, 210], "confidence": 0.8},
+            {"box": [470, 180, 490, 210], "confidence": 0.8},
+        ]}
+        self.assertIsNone(heuristic_legal_action(dispersed))
+
+    def test_constant_action_fallback_improves_synthetic_legality_and_diversity(self):
+        from backend.policy_audit import audit_constant_action_fallback
+        result = audit_constant_action_fallback(samples=500, seed=20261211)
+        base = result["baseline"]
+        fallback = result["heuristic_fallback"]
+        self.assertGreater(fallback["legal_count"], base["legal_count"])
+        self.assertGreater(fallback["distinct_actions"], base["distinct_actions"])
+        self.assertEqual(base["distinct_actions"], 1)
+        self.assertIn("no gameplay", result["metric_scope"])
 
     def test_epsilon_exploration_only_returns_playable_legal_moves(self):
         import random
@@ -399,6 +539,21 @@ class LegacyLearningParityTests(unittest.TestCase):
         self.assertLessEqual(y / 1007, max_y)
         self.assertIsNone(random_legal_action({"hand": ["giant"], "elixir": 2.0}))
 
+    def test_episode_recorder_discards_unapplied_taps(self):
+        from backend.legacy_learning import EpisodeRecorder
+        recorder = EpisodeRecorder()
+        first = {"screen": "IN_BATTLE", "ocr_data": {}, "enemies": []}
+        second = {"screen": "IN_BATTLE", "ocr_data": {}, "enemies": []}
+        action1 = {"action": "play_card", "card_slot": 0, "grid_index": 5}
+        action2 = {"action": "play_card", "card_slot": 1, "grid_index": 6}
+        recorder.observe(first, action1)
+        recorder.observe(second, action2, previous_action_applied=False)
+        closed = recorder.observe({"screen": "POST_BATTLE"}, None,
+                                  previous_action_applied=True)
+        self.assertEqual(len(closed["steps"]), 1)
+        self.assertEqual(closed["steps"][0]["state"], second)
+        self.assertEqual(closed["steps"][0]["action"], action2)
+
     def test_episode_recorder_closes_episode_with_terminal_outcome(self):
         from backend.legacy_learning import EpisodeRecorder
         recorder = EpisodeRecorder()
@@ -411,9 +566,10 @@ class LegacyLearningParityTests(unittest.TestCase):
             "screen": "POST_BATTLE",
             "screen_anchor": {"crowns": {"player": 2, "opponent": 1}},
         }, None)
-        self.assertEqual(len(summary["steps"]), 1)
+        self.assertEqual(len(summary["steps"]), 2)
         self.assertEqual(summary["terminal_reward"], 1.0)
         self.assertEqual(summary["steps"][-1]["reward"], 1.0)
+        self.assertTrue(summary["steps"][-1]["done"])
         self.assertEqual(len(recorder.completed), 1)
 
 
@@ -521,7 +677,8 @@ class HttpBridgeTests(unittest.TestCase):
         self.assertIn("hand_classifier_best.pth", body["card_model"])
         self.assertEqual(body["device"], "CPU only")
         self.assertIsNotNone(body["policy"])
-        self.assertTrue(body["policy"]["state_independent"])
+        self.assertFalse(body["policy"]["state_independent"], body["policy"])
+        self.assertGreater(body["policy"]["max_logit_delta"], 0.0)
 
         frame = _card_frame(["archers", "knight", "giant", "musketeer"], size=(1080, 2400))
         buffer = io.BytesIO()
@@ -531,6 +688,8 @@ class HttpBridgeTests(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertFalse(body["tap_permission_enabled"])
         self.assertEqual(body["state"]["hand"], ["archers", "knight", "giant", "musketeer"])
+        self.assertEqual(body["action"]["policy"], "heuristic_fallback")
+        self.assertEqual(body["action"]["policy_reason"], "start_win_condition_push")
         self.assertGreater(body["cycle_ms"], 0)
         self.assertIn("fps", body)
 

@@ -34,7 +34,8 @@ final class Backend {
         return read(connection);
     }
 
-    static byte[] postFrame(int port, byte[] jpeg, int timeoutMs, boolean allowTap) throws Exception {
+    static byte[] postFrame(int port, byte[] jpeg, int timeoutMs,
+                            boolean allowTap, String previousActionResult) throws Exception {
         HttpURLConnection connection = open(port, "/frame");
         connection.setRequestMethod("POST");
         connection.setConnectTimeout(4_000);
@@ -42,6 +43,8 @@ final class Backend {
         connection.setDoOutput(true);
         connection.setRequestProperty("Content-Type", "image/jpeg");
         connection.setRequestProperty("X-RoyaleRL-Allow-Tap", allowTap ? "1" : "0");
+        connection.setRequestProperty("X-RoyaleRL-Action-Result",
+            previousActionResult == null ? "none" : previousActionResult);
         connection.setFixedLengthStreamingMode(jpeg.length);
         try (OutputStream out = connection.getOutputStream()) {
             out.write(jpeg);

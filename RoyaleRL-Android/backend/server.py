@@ -27,6 +27,14 @@ LOG = logging.getLogger("royalerl.android")
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 
 
+VALID_ACTION_RESULTS = {"none", "pending", "success", "failed", "not_permitted"}
+
+
+def _parse_action_result(value: str | None) -> str:
+    result = str(value or "none").strip().lower()
+    return result if result in VALID_ACTION_RESULTS else "invalid"
+
+
 def _parse_memavailable_mb(lines):
     """Return Linux MemAvailable from /proc/meminfo, or None if absent/invalid."""
     for line in lines:
@@ -58,6 +66,7 @@ class InferenceService:
         self.frames_processed = 0
         self.frames_rejected = 0
         self.tap_permission_enabled = False
+        self.previous_action_result_received = "none"
 
     @staticmethod
     def available_ram_mb():
@@ -131,12 +140,15 @@ class InferenceService:
                 self.processor = FrameProcessor(
                     rl, classifier, names, original_vision=original_vision, learner=self.learner
                 )
+                self.policy_audit = None
                 if run_audit:
                     try:
                         self.policy_audit = audit_policy(rl)
                         LOG.warning("Policy audit: %s", self.policy_audit["verdict"])
                     except Exception as exc:  # the audit must never block startup
                         self.policy_audit = {"error": f"{type(exc).__name__}: {exc}"}
+                if self.learner is not None:
+                    self.learner.last_policy_audit = self.policy_audit
                 self.running = True
                 LOG.info("Both original model state_dicts loaded strictly on CPU")
             except Exception as exc:
@@ -152,7 +164,8 @@ class InferenceService:
         with self.lock:
             self.running = False
 
-    def process(self, payload: bytes, *, allow_tap: bool = False) -> dict:
+    def process(self, payload: bytes, *, allow_tap: bool = False,
+                previous_action_result: str = "none") -> dict:
         with self.lock:
             if not self.running or self.processor is None:
                 raise RuntimeError("Inference is stopped or models are not loaded. POST /start first.")
@@ -165,10 +178,14 @@ class InferenceService:
                 self.error = f"Low memory: inference paused with {available:.0f} MB free (minimum {minimum:.0f} MB)"
                 raise MemoryError(self.error)
             self.tap_permission_enabled = bool(allow_tap)
+            self.previous_action_result_received = str(previous_action_result).strip().lower()
             frame = decode_frame(payload)
             try:
+                previous_action_applied = str(previous_action_result).strip().lower() == "success"
                 state, action = self.processor.complete_decision_cycle(
-                    frame, record_experience=self.tap_permission_enabled
+                    frame,
+                    record_experience=self.tap_permission_enabled,
+                    previous_action_applied=previous_action_applied,
                 )
             except MemoryError:
                 self.running = False
@@ -196,6 +213,7 @@ class InferenceService:
                 "rejected": self.frames_rejected,
                 "capture_permission": "granted (the native app supplied a frame)",
                 "tap_permission_enabled": self.tap_permission_enabled,
+                "previous_action_result_received": str(previous_action_result).strip().lower(),
         }
 
     def snapshot(self):
@@ -214,6 +232,9 @@ class InferenceService:
             if current_audit:
                 policy = {
                     "state_independent": current_audit.get("state_independent"),
+                    "constant_action": current_audit.get("constant_action"),
+                    "max_logit_delta": current_audit.get("max_logit_delta"),
+                    "distinct_action_indices": current_audit.get("distinct_action_indices"),
                     "always_selects": current_audit.get("always_selects"),
                     "always_selects_decoded": current_audit.get("always_selects_decoded"),
                     "verdict": current_audit.get("verdict"),
@@ -237,6 +258,7 @@ class InferenceService:
                 "window": (self.last_state or {}).get("window"),
                 "last_decision": self.last_decision,
                 "tap_permission_enabled": self.tap_permission_enabled,
+                "previous_action_result_received": self.previous_action_result_received,
                 "learning": {
                     "mode": (self.learner.last_status if self.learner else "not initialized"),
                     "training_enabled": bool(self.learner and self.learner.enabled),
@@ -309,7 +331,12 @@ class Handler(BaseHTTPRequestHandler):
                 allow_tap = self.headers.get("X-RoyaleRL-Allow-Tap", "").strip().lower() in {
                     "1", "true", "yes", "on"
                 }
-                self._send(200, SERVICE.process(payload, allow_tap=allow_tap))
+                action_result = _parse_action_result(
+                    self.headers.get("X-RoyaleRL-Action-Result", "none")
+                )
+                self._send(200, SERVICE.process(
+                    payload, allow_tap=allow_tap, previous_action_result=action_result
+                ))
             except RuntimeError as exc:
                 self._send(409, {"ok": False, "error": str(exc)})
             except Exception as exc:
