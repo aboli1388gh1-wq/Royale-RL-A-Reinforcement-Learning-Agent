@@ -26,6 +26,7 @@ ANDROID = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ANDROID))
 
 from backend.compat import LEGACY_ROOT, legacy_config  # noqa: E402
+from backend.server import _parse_memavailable_mb  # noqa: E402
 from backend.agent_logic import (  # noqa: E402
     ACTION_DIM, CARD_COUNT, GRID_SIZE, STATE_DIM, decode_action, flatten_state,
 )
@@ -77,6 +78,18 @@ def _battle_frame() -> Image.Image:
     with Image.open(LEGACY_ROOT / "sorted_data/anchors/battle_anchor.PNG") as anchor:
         frame.paste(anchor.convert("RGB"), (190, 60))
     return frame
+
+
+class MemoryParsingTests(unittest.TestCase):
+    def test_uses_memavailable_in_mib(self):
+        self.assertEqual(
+            _parse_memavailable_mb(["MemTotal: 8192000 kB", "MemAvailable: 524288 kB"]),
+            512.0,
+        )
+
+    def test_missing_or_malformed_memavailable_falls_back(self):
+        self.assertIsNone(_parse_memavailable_mb(["MemFree: 1024 kB"]))
+        self.assertIsNone(_parse_memavailable_mb(["MemAvailable: unknown kB"]))
 
 
 class GeometryTests(unittest.TestCase):

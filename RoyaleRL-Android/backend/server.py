@@ -26,6 +26,18 @@ LOG = logging.getLogger("royalerl.android")
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 
 
+def _parse_memavailable_mb(lines):
+    """Return Linux MemAvailable from /proc/meminfo, or None if absent/invalid."""
+    for line in lines:
+        if line.startswith("MemAvailable:"):
+            fields = line.split()
+            try:
+                return round(int(fields[1]) / 1024.0, 1) if len(fields) >= 2 else None
+            except (ValueError, IndexError):
+                return None
+    return None
+
+
 class InferenceService:
     def __init__(self):
         self.lock = threading.RLock()
@@ -44,6 +56,17 @@ class InferenceService:
 
     @staticmethod
     def available_ram_mb():
+        # Android's libc implementation of SC_AVPHYS_PAGES may expose only
+        # immediately-free pages and omit reclaimable cache. Linux MemAvailable
+        # is the kernel's estimate of RAM that can be allocated without swapping,
+        # so prefer it and retain sysconf as a portability fallback.
+        try:
+            with open("/proc/meminfo", "r", encoding="ascii") as meminfo:
+                available = _parse_memavailable_mb(meminfo)
+            if available is not None:
+                return available
+        except OSError:
+            pass
         try:
             page_size = os.sysconf("SC_PAGE_SIZE")
             available_pages = os.sysconf("SC_AVPHYS_PAGES")

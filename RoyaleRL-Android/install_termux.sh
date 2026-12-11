@@ -8,15 +8,10 @@ fi
 
 cd "$(dirname "$0")"
 
-# Recorded behaviour (verified against Termux package metadata on 2026-12-11):
-#   python-torch      2.15.0   built for Termux Python 3.14.10
-#   python-torchvision 0.29.2   built for Termux Python 3.14.10
-# A Python 3.13.13 interpreter CANNOT import them (wrong libpython ABI), and pip's
-# manylinux cp313 wheels need glibc + nvidia-* CUDA libraries Android does not ship.
-# So: the Termux packages work only after Termux upgrades Python to 3.14.x.
-# If Python must stay at 3.13.13, skip this script; the backend still runs and
-# reports the import error instead of pretending inference works.
-echo "Updating Termux packages. This will update Termux Python to the 3.14 ABI that python-torch is built for."
+# Use Termux's own Python and native packages together. Package versions and
+# Python ABIs vary over time; verify imports under the actual installed runtime
+# rather than assuming a fixed Python version or using pip's manylinux wheels.
+echo "Updating Termux packages and installing native CPU inference dependencies."
 pkg update
 pkg upgrade -y
 pkg install -y git python python-numpy python-pillow python-torch python-torchvision
@@ -25,12 +20,12 @@ pkg install -y git python python-numpy python-pillow python-torch python-torchvi
 python - <<'PY'
 import sys
 import numpy
-from PIL import Image
+import PIL
 import torch
 import torchvision
 print("Python:", sys.version.split()[0])
 print("NumPy:", numpy.__version__)
-print("Pillow:", Image.__module__)
+print("Pillow:", PIL.__version__)
 print("PyTorch:", torch.__version__)
 print("torchvision:", torchvision.__version__)
 print("CUDA available:", torch.cuda.is_available())
@@ -50,8 +45,7 @@ PY
 then
   echo "Setup complete. Run: source .venv/bin/activate && python -m backend.server"
 else
-  echo "PyTorch is not importable under this interpreter (expected on Python 3.13.13)." >&2
-  echo "The backend and the Android app will report this instead of running inference." >&2
-  echo "Run 'pkg install python-torch' and use Termux Python 3.14.x if you can accept the version change." >&2
+  echo "A required native package failed to import under the current Termux Python." >&2
+  echo "Check the package versions and errors above; do not install pip manylinux torch wheels on Android." >&2
   exit 2
 fi
