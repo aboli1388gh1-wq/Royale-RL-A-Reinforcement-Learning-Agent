@@ -9,6 +9,7 @@ venv/
 **/build/
 local.properties
 *.apk
+RoyaleRL-Android/android/debug.keystore
 
 # Runtime-only agent data
 replay_buffer.pkl

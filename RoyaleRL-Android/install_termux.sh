@@ -7,7 +7,11 @@ if ! command -v pkg >/dev/null 2>&1; then
 fi
 
 cd "$(dirname "$0")"
-echo "Updating Termux packages. This may update Termux Python to the repository ABI."
+
+# Use Termux's own Python and native packages together. Package versions and
+# Python ABIs vary over time; verify imports under the actual installed runtime
+# rather than assuming a fixed Python version or using pip's manylinux wheels.
+echo "Updating Termux packages and installing native CPU inference dependencies."
 pkg update
 pkg upgrade -y
 pkg install -y git python python-numpy python-pillow python-torch python-torchvision
@@ -16,12 +20,12 @@ pkg install -y git python python-numpy python-pillow python-torch python-torchvi
 python - <<'PY'
 import sys
 import numpy
-from PIL import Image
+import PIL
 import torch
 import torchvision
 print("Python:", sys.version.split()[0])
 print("NumPy:", numpy.__version__)
-print("Pillow:", Image.__module__)
+print("Pillow:", PIL.__version__)
 print("PyTorch:", torch.__version__)
 print("torchvision:", torchvision.__version__)
 print("CUDA available:", torch.cuda.is_available())
@@ -33,9 +37,15 @@ python -m venv --system-site-packages .venv
 # shellcheck disable=SC1091
 source .venv/bin/activate
 python -m pip install --no-deps -r requirements.txt
-python - <<'PY'
+if python - <<'PY'
 import torch, torchvision
 print("Virtual environment sees native torch:", torch.__version__, torchvision.__version__)
+print("CUDA available:", torch.cuda.is_available())
 PY
-
-echo "Setup complete. Run: source .venv/bin/activate && python -m backend.server"
+then
+  echo "Setup complete. Run: source .venv/bin/activate && python -m backend.server"
+else
+  echo "A required native package failed to import under the current Termux Python." >&2
+  echo "Check the package versions and errors above; do not install pip manylinux torch wheels on Android." >&2
+  exit 2
+fi

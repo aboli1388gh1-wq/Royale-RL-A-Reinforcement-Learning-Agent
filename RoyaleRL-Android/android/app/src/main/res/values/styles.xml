@@ -1,8 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Framework-only theme: the app depends on no support library. -->
     <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#236B4A</item>
         <item name="android:statusBarColor">#12382A</item>
         <item name="android:navigationBarColor">#12382A</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>
