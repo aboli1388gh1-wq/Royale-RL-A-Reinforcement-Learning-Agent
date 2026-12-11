@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import threading
+import tempfile
 import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -34,7 +35,7 @@ from backend.game_state import GameStateManager  # noqa: E402
 import backend.image_processing as image_processing  # noqa: E402
 from backend.image_processing import (  # noqa: E402
     FrameProcessor, detect_game_window, crop_cards, decode_frame, normalize_frame,
-    read_elixir,
+    read_elixir, classify_game_screen, count_battle_crowns,
 )
 
 from PIL import Image  # noqa: E402
@@ -186,6 +187,24 @@ class AnchorTests(unittest.TestCase):
         back = mapper.to_reference(frame)
         self.assertEqual(back.size, legacy_config.REFERENCE_RESOLUTION)
 
+    def test_original_screen_state_and_crown_anchors(self):
+        with Image.open(LEGACY_ROOT / "sorted_data/anchors/game_anchor.PNG") as anchor:
+            battle = Image.new("RGB", legacy_config.REFERENCE_RESOLUTION, (20, 60, 110))
+            battle.paste(anchor.convert("RGB"), (60, 0))
+        self.assertEqual(classify_game_screen(battle)["state"], "IN_BATTLE")
+
+        with Image.open(LEGACY_ROOT / "sorted_data/anchors/ok_anchor.PNG") as anchor:
+            result = Image.new("RGB", legacy_config.REFERENCE_RESOLUTION, (20, 60, 110))
+            result.paste(anchor.convert("RGB"), (180, 400))
+        self.assertEqual(classify_game_screen(result)["state"], "POST_BATTLE")
+
+        with Image.open(LEGACY_ROOT / "sorted_data/anchors/bluecrowns.PNG") as crown:
+            frame = Image.new("RGB", legacy_config.REFERENCE_RESOLUTION, (20, 60, 110))
+            frame.paste(crown.convert("RGB"), (100, 60))
+            frame.paste(crown.convert("RGB"), (160, 60))
+            frame.paste(crown.convert("RGB"), (220, 700))
+        self.assertEqual(count_battle_crowns(frame), {"player": 1, "opponent": 2})
+
 
 class ElixirTemplateTests(unittest.TestCase):
     def test_reads_every_original_elixir_template(self):
@@ -326,6 +345,78 @@ class PolicyAuditTests(unittest.TestCase):
         self.assertIsNone(decode_action(CARD_COUNT * GRID_SIZE, state))
 
 
+class LegacyLearningParityTests(unittest.TestCase):
+    def test_reward_matches_original_tower_enemy_and_king_terms(self):
+        from backend.legacy_learning import calculate_reward, terminal_reward
+        last = {
+            "ocr_data": {"ptl": "2534", "ptr": "2534", "tk": None,
+                         "pbl": "2534", "pbr": "2534", "bk": "4008"},
+            "enemies": [{}, {}, {}, {}],
+        }
+        current = {
+            "ocr_data": {"ptl": "1267", "ptr": None, "tk": "4008",
+                         "pbl": "1267", "pbr": "2534", "bk": "4008"},
+            "enemies": [{}, {}],
+        }
+        # +0.5 enemy tower damage, -0.5 friendly tower damage, +0.2 for two
+        # fewer detections, and -0.5 for early King activation = -0.3.
+        self.assertAlmostEqual(calculate_reward(last, current), -0.3, places=6)
+        self.assertEqual(terminal_reward(2, 1), 1.0)
+        self.assertEqual(terminal_reward(0, 1), -1.0)
+        self.assertEqual(terminal_reward(1, 1), 0.0)
+        self.assertIsNone(terminal_reward(None, 1))
+
+    def test_bounded_replay_round_trips_without_pickle(self):
+        from backend.legacy_learning import BoundedReplayBuffer
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "replay.npz"
+            buffer = BoundedReplayBuffer(capacity=100, state_dim=3, path=path)
+            buffer.add([1, 2, 3], 7, 0.25, [4, 5, 6])
+            buffer.epsilon = 0.42
+            buffer.save()
+            loaded = BoundedReplayBuffer(capacity=100, state_dim=3, path=path)
+            self.assertEqual(loaded.size, 1)
+            self.assertEqual(loaded.ptr, 1)
+            self.assertAlmostEqual(loaded.epsilon, 0.42)
+            self.assertEqual(loaded.actions[0], 7)
+            self.assertAlmostEqual(float(loaded.rewards[0]), 0.25)
+            self.assertEqual(loaded.states[0].tolist(), [1.0, 2.0, 3.0])
+
+    def test_epsilon_exploration_only_returns_playable_legal_moves(self):
+        import random
+        from backend.legacy_learning import random_legal_action
+        state = {"hand": ["giant", "knight", None, "arrows"], "elixir": 3.0}
+        action = random_legal_action(state, random.Random(13))
+        self.assertIn(action["card_slot"], (1, 3))
+        self.assertIn(action["card"], ("knight", "arrows"))
+        self.assertTrue(action["exploration"])
+        self.assertEqual(action["raw_index"], action["card_slot"] * GRID_SIZE + action["grid_index"])
+        x, y = action["position"]
+        min_x, min_y, max_x, max_y = legacy_config.ARENA_BBOX
+        self.assertGreaterEqual(x / 565, min_x)
+        self.assertLessEqual(x / 565, max_x)
+        self.assertGreaterEqual(y / 1007, min_y)
+        self.assertLessEqual(y / 1007, max_y)
+        self.assertIsNone(random_legal_action({"hand": ["giant"], "elixir": 2.0}))
+
+    def test_episode_recorder_closes_episode_with_terminal_outcome(self):
+        from backend.legacy_learning import EpisodeRecorder
+        recorder = EpisodeRecorder()
+        state = {"screen": "IN_BATTLE", "ocr_data": {}, "enemies": []}
+        action = {"action": "play_card", "card_slot": 0, "position": [10, 20]}
+        self.assertIsNone(recorder.observe(state, action))
+        next_state = {"screen": "IN_BATTLE", "ocr_data": {}, "enemies": []}
+        self.assertIsNone(recorder.observe(next_state, action))
+        summary = recorder.observe({
+            "screen": "POST_BATTLE",
+            "screen_anchor": {"crowns": {"player": 2, "opponent": 1}},
+        }, None)
+        self.assertEqual(len(summary["steps"]), 1)
+        self.assertEqual(summary["terminal_reward"], 1.0)
+        self.assertEqual(summary["steps"][-1]["reward"], 1.0)
+        self.assertEqual(len(recorder.completed), 1)
+
+
 class DecisionCycleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -438,6 +529,7 @@ class HttpBridgeTests(unittest.TestCase):
         status, body = self._request("POST", "/frame", data=buffer.getvalue(), content_type="image/jpeg")
         self.assertEqual(status, 200, body)
         self.assertTrue(body["ok"])
+        self.assertFalse(body["tap_permission_enabled"])
         self.assertEqual(body["state"]["hand"], ["archers", "knight", "giant", "musketeer"])
         self.assertGreater(body["cycle_ms"], 0)
         self.assertIn("fps", body)
@@ -445,7 +537,10 @@ class HttpBridgeTests(unittest.TestCase):
         status, body = self._request("GET", "/status")
         self.assertEqual(status, 200)
         self.assertGreaterEqual(body["frames"], 1)
+        self.assertEqual(body["action_interval_s"], 2.0)
         self.assertIsNotNone(body["last_frame_at"])
+        self.assertEqual(body["learning"]["replay_size"], 0)
+        self.assertEqual(body["learning"]["epsilon"], 1.0)
 
         status, body = self._request("POST", "/stop", data=b"")
         self.assertEqual(status, 200)

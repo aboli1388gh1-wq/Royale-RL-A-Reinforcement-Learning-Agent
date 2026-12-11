@@ -68,7 +68,10 @@ public class MainActivity extends Activity {
         SharedPreferences prefs = getSharedPreferences("royalerl", MODE_PRIVATE);
         int port = prefs.getInt("port", DEFAULT_PORT);
         portInput.setText(String.valueOf(port));
-        autoTap.setChecked(prefs.getBoolean("auto_tap", true));
+        // Require a fresh, explicit opt-in each launch; legacy saved preferences
+        // must never silently re-enable taps while the user is validating parity.
+        autoTap.setChecked(false);
+        prefs.edit().putBoolean("auto_tap", false).apply();
         log("Ready. Backend target: http://127.0.0.1:" + port);
         log("Tap Start to grant screen capture and load the original models.");
         startPolling();
