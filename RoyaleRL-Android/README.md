@@ -2,7 +2,7 @@
 
 This is an Android-oriented runtime for the existing `RoyaleRL` project. It keeps every original checkpoint and the trained DecisionTransformer/MobileNetV2 architectures intact. Python inference runs locally in Termux on CPU; the Android app uses `MediaProjection` for frames and an opt-in Accessibility service for taps. No cloud/API service is used.
 
-> **Honest compatibility status:** the source, Python image/state path, server, tests, and Android project are implemented. This checkout has no PyTorch, torchvision, Android SDK, or attached Android 16 device, so the two model loads and APK/device run cannot be claimed as tested here. Standard upstream CPython does not ship an ordinary PyTorch wheel for Termux Android/aarch64/Python 3.13.13. You must supply a compatible native Termux PyTorch + torchvision build before `/start` can load the original weights. The app reports this as an error rather than pretending inference succeeded.
+> **Honest compatibility status:** Termux provides native ARM64 packages for PyTorch and torchvision; use those packages, not pip wheels. This checkout itself has no PyTorch, Android SDK, or attached device, so model loading and device behavior are not tested here. Termux package builds follow Termux's current Python ABI and may upgrade Python from 3.13 to the repository version. If Python 3.13.13 must remain exact, first verify that the installed native `python-torch` and `python-torchvision` packages import under that interpreter. The app reports import/load errors instead of pretending inference succeeded.
 
 ## Repository changes and preserved files
 
@@ -31,7 +31,7 @@ The card checkpoint parameter names/shapes match torchvision MobileNetV2 and end
 
 ## Known incompatibilities and behavior
 
-1. **PyTorch on this exact Termux environment:** upstream PyTorch's normal pip distribution is not a supported Android/Termux Python 3.13 ARM64 wheel. This repository therefore does not pin an imaginary `torch` wheel in `requirements.txt`. Install a native package only if your configured Termux repository explicitly supplies a Python 3.13 ARM64 PyTorch build and a matching torchvision build. Verify first with `python -c 'import torch, torchvision; print(torch.__version__, torchvision.__version__, torch.cuda.is_available())'`. The required device must print `False` for CUDA. If unavailable, the current all-local Termux inference path cannot load these PyTorch files; use a maintained native Termux build or port/export the models on a supported development machine to an Android runtime (e.g. ExecuTorch/ONNX Runtime) and implement/validate that runtime before enabling automatic play. No exported or replacement weights are fabricated here.
+1. **PyTorch on Termux:** install the native `python-torch` and `python-torchvision` packages from Termux's package repositories; do not `pip install torch` or use Linux manylinux wheels on Android. These packages are built against the Termux Python ABI and may upgrade the system Python. Verify the actual environment with `python -c 'import torch, torchvision; print(torch.__version__, torchvision.__version__, torch.cuda.is_available())'`; CUDA must print `False`. Python 3.13.13 compatibility depends on the package ABI currently offered by the Termux mirror; this checkout could not test that. If imports fail, don't proceed to gameplay. No exported or replacement weights are fabricated here.
 2. **Enemy detector:** `enemy_boundary_detector.pt` is a large (~103 MB) serialized YOLO training checkpoint whose pickle refers to repository-specific YOLO Python classes. The old `vision.py` calls `torch.hub.load('WongKinYiu/yolov9', ...)`, which requires a desktop-oriented PyTorch/HUB setup and network code retrieval. Loading a full Python YOLO object directly from this checkpoint in a sandboxed Android Python process is unsafe and not a portable state-dict load. The file is preserved, but detection is disabled and the state returns `enemies: []` with an explicit status. To enable it, provide the exact matching YOLO implementation/dependency and export/test an Android-supported inference artifact; no reliable compatible alternative can be inferred from the checkpoint alone.
 3. **Tower OCR/time:** old code depended on EasyOCR. It is not included because its runtime/model footprint and native dependency chain are unsuitable for this Android-targeted pipeline. Tower OCR fields stay present as `None` and are never invented. This means tower-health rewards/state are not visually available. Elixir uses the original template images with a NumPy correlation routine; card classification uses the trained model.
 4. **Menu anchors:** the Android client captures the screen and supplies frames but does not autonomously navigate menu/post-battle screens. The policy loop is intended to operate while the game is already in a battle. The old `GameStateManager`'s desktop `ImageGrab`/OpenCV anchor flow is not imported.
@@ -41,20 +41,17 @@ The card checkpoint parameter names/shapes match torchvision MobileNetV2 and end
 ## Termux install and start
 
 1. Install Termux from a trusted current distribution and allow enough free storage/RAM for Python and approximately 170 MB of original model files. The classifier and RL checkpoint together occupy ~71 MB on disk; in-memory model tensors and Python/native runtime require substantially more.
-2. In Termux, install base tools and get the repository:
+2. In Termux, clone the project and run its installer:
 
    ```sh
    pkg update
-   pkg install python git python-numpy python-pillow
-   git clone https://github.com/aboli1388gh1-wq/Royale-RL-A-Reinforcement-Learning-Agent.git
+   pkg install git
+   git clone --branch arena/c783247d-royale-rl-a-reinforcement-lear https://github.com/aboli1388gh1-wq/Royale-RL-A-Reinforcement-Learning-Agent.git
    cd Royale-RL-A-Reinforcement-Learning-Agent/RoyaleRL-Android
-   python -m venv --system-site-packages .venv
-   . .venv/bin/activate
-   python -m pip install --upgrade pip
-   python -m pip install -r requirements.txt
+   bash install_termux.sh
    ```
 
-   NumPy and Pillow are installed from Termux's native packages before the venv so they use Android/bionic-compatible builds. The requirements file records the supported Python version ranges, but Android wheels were not verified on a physical Termux device here; if a native package is absent, check `pkg search numpy` / `pkg search pillow` rather than forcing a glibc/manylinux wheel. PyTorch and torchvision must come from a native Android/Termux source that builds for the exact Python ABI; there is intentionally no invalid `pip install torch` instruction. Before continuing, verify the import command in the compatibility section.
+   The script installs NumPy, Pillow, PyTorch, and torchvision from Termux's native package repository, checks imports and CPU mode, then creates a venv that can see those native packages. It may upgrade Termux Python to match the packages; check `python --version` afterward. If you must stay on Python 3.13.13, stop if the native imports fail rather than installing an ABI-mismatched wheel. The script does not install CUDA or download models; it uses the checkpoint files already in the cloned repository.
 3. Start the local server from `RoyaleRL-Android`:
 
    ```sh
@@ -77,7 +74,7 @@ The first `POST /start` is intentionally triggered by the Android app so model l
 
 ## Build the native APK
 
-Build on a machine with Android SDK Platform 36, JDK 17, and Gradle 8.11+ (or a compatible Gradle installation), with Android SDK licenses accepted. `android/` contains the complete Gradle source project; no Gradle wrapper binary is vendored.
+A debug APK is built by the **Android debug APK** GitHub Actions workflow. Download its `RoyaleRL-Android-debug-apk` artifact from the successful run at [Actions](https://github.com/aboli1388gh1-wq/Royale-RL-A-Reinforcement-Learning-Agent/actions/workflows/android-apk.yml). This confirms compilation only; it is not a physical-device test. To build locally, use Android SDK Platform 36, JDK 17, Gradle 8.14+, and accepted SDK licenses. `android/` contains the Gradle source project; no wrapper binary is vendored.
 
 ```sh
 cd RoyaleRL-Android/android
@@ -95,7 +92,7 @@ From `RoyaleRL-Android`:
 python -m unittest discover -s tests -v
 ```
 
-Image decoding/resizing/card crops, checkpoint architecture dimensions, and legacy-shaped state construction are independent tests. Model tests actually load the original files, assert CPU placement, run classifier inference, run RL inference, and exercise a full frame-to-decision cycle. They are skipped when PyTorch/torchvision cannot import; a skip is **not** a successful model test. On a properly configured Termux/device environment, rerun and require those tests to pass before treating the model path as verified. The actual APK must also be built and device-tested; this environment did not have an Android SDK/device.
+Image decoding/resizing/card crops, checkpoint architecture dimensions, and legacy-shaped state construction are independent tests. Model tests actually load the original files, assert CPU placement, run classifier inference, run RL inference, and exercise a full frame-to-decision cycle. They are skipped when PyTorch/torchvision cannot import; a skip is **not** a successful model test. On a properly configured Termux/device environment, rerun and require those tests to pass before treating the model path as verified. The debug APK compiles in GitHub Actions, but still needs installation and capture/tap testing on a physical Android 16 device.
 
 ## Data and safety
 
