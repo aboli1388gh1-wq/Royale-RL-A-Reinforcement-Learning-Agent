@@ -45,7 +45,7 @@ or a file manager.
 - Malformed JPEG → 422 JSON, empty body → 422 JSON, `/stop` → 200 `running: false`, frame after stop → 409.
 
 **Current parity work (not an end-to-end pass)**
-- Added original-state anchor classification, optional calls into the original EasyOCR/YOLOv9 loading/inference path, legacy reward terms, epsilon-greedy actions, persistent bounded float32 replay, and opt-in training with the original model/loss. Training uses 10 batch-1 updates after 100 transitions by default when explicitly enabled, saves separate adaptive weights, and never overwrites base weights. Neither training runtime nor learning quality has been validated on Termux/device.
+- Added original-state anchor classification, optional calls into the original EasyOCR/YOLOv9 loading/inference path, legacy reward terms, epsilon-greedy actions, persistent bounded float32 replay, and the original model/loss trainer. After 100 tap-authorized transitions it trains automatically by default only when at least 512 MB is available; 10 batch-1 updates save separate adaptive weights and never overwrite base weights. Set ROYALERL_TRAIN_ON_DEVICE=0 to disable. Training runtime and learning quality have not been validated on Termux/device.
 - The original 21-test suite passed earlier. Two RAM-parser and five screen/reward/replay tests were added later. Current total is 28; 17 tests not requiring PyTorch passed in this sandbox (using temporary NumPy/Pillow installs). The full suite and torch-backed model/trainer tests were not run because PyTorch is absent. `compileall` and `git diff --check` passed. Physical Termux/phone validation is still required.
 
 **APK**
@@ -76,7 +76,7 @@ or a file manager.
 | Enemy detection | **Optional, unverified** | Connected to the original Torch Hub YOLOv9 loader under `ROYALERL_FULL_VISION=1`; default off; Termux inference has not been tested. |
 | Tower OCR / tower health | **Optional, unverified** | Connected to original EasyOCR regions under full-vision mode; dependency/model compatibility and accuracy on device not established. |
 | Six-tower state, battle timer | **Partial** | Tower fields can flow from OCR; battle timer OCR is read but not added as a model state dimension, matching the original state vector. Full-vision runtime unverified. |
-| Reward-based online learning | **Implemented, opt-in, unverified** | Original reward terms and CE objective; bounded float32 replay and separate adaptive checkpoint. Enable with `ROYALERL_TRAIN_ON_DEVICE=1`; 10 batch-1 updates/battle after 100 transitions. No on-device runtime or strength evaluation yet. |
+| Reward-based online learning | **Implemented, gated, unverified** | Original reward terms and CE objective; bounded float32 replay and separate adaptive checkpoint. Starts after 100 tap-authorized transitions if at least 512 MB is free; set `ROYALERL_TRAIN_ON_DEVICE=0` to disable. Ten batch-1 updates per episode by default. No on-device runtime or strength evaluation yet; original CE imitates actions rather than reward-weighted RL. |
 | Menu navigation | **Not implemented** | Screen states are classified, but Android does not autonomously tap menu/result controls. |
 | Landscape / reskinned UI | **Unverified** | Mapping assumes portrait with the legacy battle anchor visible. |
 

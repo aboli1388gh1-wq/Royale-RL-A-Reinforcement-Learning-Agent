@@ -526,13 +526,16 @@ class FrameProcessor:
                           if self.learner is not None
                           else infer_action(self.rl_model, state, self.agent_runtime))
                 self.last_decision_at = now
+                state["decision_status"] = "action_selected" if action is not None else "no_legal_action"
                 completed_episode = self.episode_recorder.observe(
                     state, action if record_experience else None
                 )
             else:
                 action = None
+                state["decision_status"] = "cooldown"
         else:
             action = None
+            state["decision_status"] = "not_in_battle"
             self.last_decision_at = None
             completed_episode = self.episode_recorder.observe(state, None)
         if completed_episode is not None:

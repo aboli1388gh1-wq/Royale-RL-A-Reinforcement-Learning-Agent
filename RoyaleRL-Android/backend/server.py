@@ -181,7 +181,7 @@ class InferenceService:
                     self.error = f"CPU inference allocation failed; stopped: {exc}"
                 raise
             self.frames_processed += 1
-            if action is None:
+            if state.get("decision_status") == "no_legal_action":
                 self.frames_rejected += 1
             self.last_frame_at = time.time()
             self.last_state = state
@@ -207,12 +207,16 @@ class InferenceService:
             except Exception:
                 pass
             policy = None
-            if self.policy_audit:
+            current_audit = (self.learner.last_policy_audit
+                             if self.learner and self.learner.last_policy_audit
+                             and "state_independent" in self.learner.last_policy_audit
+                             else self.policy_audit)
+            if current_audit:
                 policy = {
-                    "state_independent": self.policy_audit.get("state_independent"),
-                    "always_selects": self.policy_audit.get("always_selects"),
-                    "always_selects_decoded": self.policy_audit.get("always_selects_decoded"),
-                    "verdict": self.policy_audit.get("verdict"),
+                    "state_independent": current_audit.get("state_independent"),
+                    "always_selects": current_audit.get("always_selects"),
+                    "always_selects_decoded": current_audit.get("always_selects_decoded"),
+                    "verdict": current_audit.get("verdict"),
                 }
             return {
                 "service": "RoyaleRL-Android",

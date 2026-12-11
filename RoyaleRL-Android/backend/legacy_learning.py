@@ -208,9 +208,10 @@ class BoundedReplayBuffer:
 class OnDeviceTrainer:
     """Original CE training objective, using a bounded replay and separate weights.
 
-    Training is explicit opt-in via ROYALERL_TRAIN_ON_DEVICE=1. Default budget is
-    ten batch-1 updates per completed battle (versus desktop 500 updates at
-    batch 64). The buffer and adaptive checkpoint live outside the git checkout.
+    Training runs after tap-authorized episodes by default when memory permits;
+    set ROYALERL_TRAIN_ON_DEVICE=0 to disable it. Default budget is ten batch-1
+    updates per battle (versus desktop 500 updates at batch 64). The buffer and
+    adaptive checkpoint live outside the git checkout and base weights are intact.
     """
 
     CONTEXT_LEN = 10
@@ -229,10 +230,11 @@ class OnDeviceTrainer:
             capacity=int(os.getenv("ROYALERL_REPLAY_CAPACITY", "1024")),
             state_dim=model_dimensions()[0], path=self.data_dir / "replay_buffer_android.npz",
         )
-        self.enabled = os.getenv("ROYALERL_TRAIN_ON_DEVICE", "0").strip().lower() in {"1", "true", "yes", "on"}
+        self.enabled = os.getenv("ROYALERL_TRAIN_ON_DEVICE", "1").strip().lower() not in {"0", "false", "no", "off"}
         self.updates = max(1, min(100, int(os.getenv("ROYALERL_TRAIN_UPDATES", "10"))))
         self.last_status = "enabled" if self.enabled else "disabled; set ROYALERL_TRAIN_ON_DEVICE=1"
         self.last_loss = None
+        self.last_policy_audit = None
         self.adaptive_loaded = False
         self.epsilon = self.buffer.epsilon
         self._load_adaptive()
@@ -291,12 +293,9 @@ class OnDeviceTrainer:
             self.buffer.add(state, int(slot) * GRID_SIZE + int(grid),
                             float(step.get("reward", 0.0)), next_state)
             added += 1
-        # Keep exploration at the original epsilon=1.0 until training is enabled;
-        # decaying into a known state-independent checkpoint with no learning
-        # would reduce action diversity rather than improve play.
-        if steps and self.enabled:
-            self.epsilon = max(0.1, self.epsilon * 0.99)
-            self.buffer.epsilon = self.epsilon
+        # Do not decay epsilon merely because a game ended; only a successful
+        # optimizer pass can reduce exploration, avoiding fallback to a known
+        # state-independent policy when training is skipped for RAM/data reasons.
         self.buffer.save()
         if not self.enabled:
             self.last_status = (f"recorded {added} transitions; training disabled; "
@@ -313,10 +312,31 @@ class OnDeviceTrainer:
                     "trained": False, "status": self.last_status}
         return self._train(added)
 
+    @staticmethod
+    def _available_ram_mb() -> float | None:
+        try:
+            with open("/proc/meminfo", "r", encoding="ascii") as source:
+                for line in source:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) / 1024.0
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES")) / (1024 * 1024)
+        except (OSError, ValueError, AttributeError):
+            return None
+
     def _train(self, added: int) -> dict:
         import torch.nn.functional as F
 
         torch = self.torch
+        available = self._available_ram_mb()
+        minimum_ram = float(os.getenv("ROYALERL_TRAIN_MIN_RAM_MB", "512"))
+        if available is not None and available < minimum_ram:
+            self.last_status = (f"training deferred: {available:.0f} MB available, "
+                                f"need {minimum_ram:.0f} MB for safe optimizer allocation")
+            return {"added": added, "buffer_size": self.buffer.size,
+                    "trained": False, "status": self.last_status}
         batch_size = max(1, min(2, int(os.getenv("ROYALERL_TRAIN_BATCH_SIZE", "1"))))
         optimizer = None
         start = time.monotonic()
@@ -347,8 +367,24 @@ class OnDeviceTrainer:
             self.adaptive_loaded = True
             self.model.eval()
             self.last_loss = sum(losses) / len(losses)
+            try:
+                from .policy_audit import audit_policy
+                self.last_policy_audit = audit_policy(self.model, samples=8)
+            except Exception as audit_exc:
+                self.last_policy_audit = {"error": f"{type(audit_exc).__name__}: {audit_exc}"}
+            responsive = (
+                self.last_policy_audit.get("state_independent") is False
+                and self.last_policy_audit.get("distinct_action_indices", 0) > 1
+            )
+            if responsive:
+                self.epsilon = max(0.1, self.epsilon * 0.99)
+                self.buffer.epsilon = self.epsilon
+                self.buffer.save()
+            audit_verdict = (self.last_policy_audit or {}).get("verdict", "audit unavailable")
             self.last_status = (f"trained {len(losses)} bounded updates; mean CE loss "
-                                f"{self.last_loss:.4f}; {time.monotonic() - start:.1f}s")
+                                f"{self.last_loss:.4f}; policy={audit_verdict}; "
+                                f"epsilon={self.epsilon:.3f}; "
+                                f"{time.monotonic() - start:.1f}s")
             return {"added": added, "buffer_size": self.buffer.size, "trained": True,
                     "updates": len(losses), "mean_loss": self.last_loss,
                     "status": self.last_status}
@@ -363,7 +399,7 @@ class OnDeviceTrainer:
             import gc
             gc.collect()
             # Never leave a partially updated model active if training fails.
-            recovery_path = self.adaptive_checkpoint if self.adaptive_checkpoint.exists() else self.base_checkpoint
+            recovery_path = self.adaptive_checkpoint if self.adaptive_loaded else self.base_checkpoint
             try:
                 weights = torch.load(recovery_path, map_location="cpu", weights_only=True)
                 self.model.load_state_dict(weights, strict=True)
