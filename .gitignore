@@ -1,0 +1,14 @@
+# Python runtime/test artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Android/Gradle build outputs
+.gradle/
+**/build/
+local.properties
+*.apk
+
+# Runtime-only agent data
+replay_buffer.pkl
