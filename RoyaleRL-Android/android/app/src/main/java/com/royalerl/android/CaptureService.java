@@ -184,7 +184,8 @@ public class CaptureService extends Service {
             byte[] jpeg = out.toByteArray();
 
             long startedAt = System.currentTimeMillis();
-            byte[] body = Backend.postFrame(port, jpeg, READ_TIMEOUT_MS);
+            byte[] body = Backend.postFrame(
+                port, jpeg, READ_TIMEOUT_MS, allowTap && TapAccessibilityService.isReady());
             long latency = System.currentTimeMillis() - startedAt;
             framesSent++;
             JSONObject response = new JSONObject(new String(body, "UTF-8"));

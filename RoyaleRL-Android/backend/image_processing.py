@@ -13,6 +13,7 @@ coordinates are mapped onto the legacy 565x1007 plane and back to the capture.
 from __future__ import annotations
 
 import io
+import os
 import time
 from functools import lru_cache
 
@@ -431,17 +432,20 @@ class FrameProcessor:
     """One reusable inference path, with models loaded exactly once per process."""
 
     def __init__(self, rl_model, card_model, class_names, use_anchor_detection: bool = True,
-                 original_vision=None):
+                 original_vision=None, learner=None):
         self.rl_model = rl_model
         self.card_model = card_model
         self.class_names = list(class_names)
         self.started_at = time.monotonic()
         self.frame_count = 0
+        self.action_interval_s = max(0.5, float(os.getenv("ROYALERL_ACTION_INTERVAL_S", "2.0")))
+        self.last_decision_at = None
         self.last_fps = 0.0
         self.last_cycle_ms = 0.0
         self.last_window = None
         self.use_anchor_detection = use_anchor_detection
         self.original_vision = original_vision
+        self.learner = learner
         self.state_manager = GameStateManager()
         from .legacy_learning import EpisodeRecorder
         self.episode_recorder = EpisodeRecorder()
@@ -504,7 +508,7 @@ class FrameProcessor:
         state["window"] = window
         return state
 
-    def complete_decision_cycle(self, frame: Image.Image) -> tuple[dict, dict | None]:
+    def complete_decision_cycle(self, frame: Image.Image, *, record_experience: bool = True) -> tuple[dict, dict | None]:
         from .agent_logic import infer_action
 
         if self.agent_runtime is None:
@@ -512,11 +516,39 @@ class FrameProcessor:
         start = time.perf_counter()
         mapper = detect_game_window(frame) if self.use_anchor_detection else GameWindowMapper()
         state = self.build_state(frame, mapper)
-        action = (infer_action(self.rl_model, state, self.agent_runtime)
-                  if state["screen"] == "IN_BATTLE" else None)
-        episode_summary = self.episode_recorder.observe(state, action)
-        if episode_summary is not None:
-            self.last_episode = episode_summary
+        now = time.monotonic()
+        completed_episode = None
+        if state["screen"] == "IN_BATTLE":
+            should_decide = (self.last_decision_at is None or
+                             now - self.last_decision_at >= self.action_interval_s)
+            if should_decide:
+                action = (self.learner.decide_action(state, self.agent_runtime)
+                          if self.learner is not None
+                          else infer_action(self.rl_model, state, self.agent_runtime))
+                self.last_decision_at = now
+                completed_episode = self.episode_recorder.observe(
+                    state, action if record_experience else None
+                )
+            else:
+                action = None
+        else:
+            action = None
+            self.last_decision_at = None
+            completed_episode = self.episode_recorder.observe(state, None)
+        if completed_episode is not None:
+            if self.learner is not None:
+                learning = self.learner.learn_from_game(completed_episode)
+                self.last_episode = {
+                    "steps": len(completed_episode["steps"]),
+                    "terminal_reward": completed_episode["terminal_reward"],
+                    "training": learning,
+                }
+            else:
+                self.last_episode = {
+                    "steps": len(completed_episode["steps"]),
+                    "terminal_reward": completed_episode["terminal_reward"],
+                    "training": "not run; trainer is unavailable",
+                }
         elapsed = max(time.perf_counter() - start, 1e-6)
         self.frame_count += 1
         self.last_cycle_ms = round(elapsed * 1000.0, 1)

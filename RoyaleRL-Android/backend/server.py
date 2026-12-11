@@ -51,11 +51,13 @@ class InferenceService:
         self.started_at = time.time()
         self.policy_audit = None
         self.original_vision = None
+        self.learner = None
         self.vision_status = "not loaded"
         self.last_decision = None
         self.last_state = None
         self.frames_processed = 0
         self.frames_rejected = 0
+        self.tap_permission_enabled = False
 
     @staticmethod
     def available_ram_mb():
@@ -121,8 +123,14 @@ class InferenceService:
                     self.vision_status = "original EasyOCR + YOLOv9 active"
                 else:
                     self.vision_status = "disabled by ROYALERL_FULL_VISION=0"
+                from .legacy_learning import OnDeviceTrainer
+                self.learner = OnDeviceTrainer(rl, MODEL_DIR / "rl_agent.pt")
+                if self.learner.adaptive_loaded:
+                    self.rl_status = "loaded: rl_agent.pt + Android adaptive weights (strict, CPU)"
                 self.original_vision = original_vision
-                self.processor = FrameProcessor(rl, classifier, names, original_vision=original_vision)
+                self.processor = FrameProcessor(
+                    rl, classifier, names, original_vision=original_vision, learner=self.learner
+                )
                 if run_audit:
                     try:
                         self.policy_audit = audit_policy(rl)
@@ -144,7 +152,7 @@ class InferenceService:
         with self.lock:
             self.running = False
 
-    def process(self, payload: bytes) -> dict:
+    def process(self, payload: bytes, *, allow_tap: bool = False) -> dict:
         with self.lock:
             if not self.running or self.processor is None:
                 raise RuntimeError("Inference is stopped or models are not loaded. POST /start first.")
@@ -156,9 +164,12 @@ class InferenceService:
                 self.running = False
                 self.error = f"Low memory: inference paused with {available:.0f} MB free (minimum {minimum:.0f} MB)"
                 raise MemoryError(self.error)
+            self.tap_permission_enabled = bool(allow_tap)
             frame = decode_frame(payload)
             try:
-                state, action = self.processor.complete_decision_cycle(frame)
+                state, action = self.processor.complete_decision_cycle(
+                    frame, record_experience=self.tap_permission_enabled
+                )
             except MemoryError:
                 self.running = False
                 self.error = "Out of memory during inference; stopped frame processing to protect Android"
@@ -184,6 +195,7 @@ class InferenceService:
                 "frames": self.frames_processed,
                 "rejected": self.frames_rejected,
                 "capture_permission": "granted (the native app supplied a frame)",
+                "tap_permission_enabled": self.tap_permission_enabled,
         }
 
     def snapshot(self):
@@ -210,6 +222,7 @@ class InferenceService:
                 "device": "CPU only",
                 "fps": round(self.processor.last_fps, 2) if self.processor else 0.0,
                 "cycle_ms": self.processor.last_cycle_ms if self.processor else 0.0,
+                "action_interval_s": self.processor.action_interval_s if self.processor else 2.0,
                 "last_frame_at": self.last_frame_at,
                 "frames": self.frames_processed,
                 "rejected": self.frames_rejected,
@@ -219,8 +232,15 @@ class InferenceService:
                 "capture": "frames received" if self.last_frame_at else "awaiting native app permission/frame",
                 "window": (self.last_state or {}).get("window"),
                 "last_decision": self.last_decision,
+                "tap_permission_enabled": self.tap_permission_enabled,
                 "learning": {
-                    "mode": "reward/trajectory collection only; training disabled pending Android validation",
+                    "mode": (self.learner.last_status if self.learner else "not initialized"),
+                    "training_enabled": bool(self.learner and self.learner.enabled),
+                    "epsilon": round(self.learner.epsilon, 4) if self.learner else None,
+                    "replay_size": self.learner.buffer.size if self.learner else 0,
+                    "replay_capacity": self.learner.buffer.capacity if self.learner else 0,
+                    "adaptive_checkpoint": (str(self.learner.adaptive_checkpoint)
+                                             if self.learner else None),
                     "completed_episodes": (len(self.processor.episode_recorder.completed)
                                            if self.processor else 0),
                     "last_episode": self.processor.last_episode if self.processor else None,
@@ -282,7 +302,10 @@ class Handler(BaseHTTPRequestHandler):
                 payload = self.rfile.read(length)
                 if len(payload) != length:
                     raise ValueError("Truncated frame upload")
-                self._send(200, SERVICE.process(payload))
+                allow_tap = self.headers.get("X-RoyaleRL-Allow-Tap", "").strip().lower() in {
+                    "1", "true", "yes", "on"
+                }
+                self._send(200, SERVICE.process(payload, allow_tap=allow_tap))
             except RuntimeError as exc:
                 self._send(409, {"ok": False, "error": str(exc)})
             except Exception as exc:
