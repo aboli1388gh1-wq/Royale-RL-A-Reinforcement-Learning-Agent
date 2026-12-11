@@ -1,6 +1,6 @@
 # RoyaleRL-Android — final verification report
 
-Date: 2026-12-11 · Branch: `arena/b12bad02-royale-rl-a-reinforcement-lear` · Updated APK: v1.2 (coordinate mapping fix)
+Date: 2026-12-11 · Branch: `arena/b12bad02-royale-rl-a-reinforcement-lear` · Updated APK: v1.3 (tap-off launch default)
 Runtime used for every measurement below: **CPython 3.13.13, torch 2.9.1+cu128, torchvision 0.24.1+cu128,
 `torch.cuda.is_available() == False`**, NumPy 2.3.4, Pillow 11.3.0, x86-64 Linux (built from source in this
 sandbox). No model file was modified: `rl_agent.pt` `035dd8dd…ef6d`, `rl_agent_final.pt` `d6102cbb…49e8`,
@@ -12,8 +12,8 @@ sandbox). No model file was modified: `rl_agent.pt` `035dd8dd…ef6d`, `rl_agent
 | --- | --- |
 | APK | `RoyaleRL.apk` (repository root / downloadable asset) |
 | Size | 33,831 bytes (0.03 MB) |
-| SHA-256 | `6fd1bb8ddd2efe43d576581495069d5c0b3acf2281c2b64eb76935cf20715868` |
-| Package | `com.royalerl.android` v1.2 (versionCode 3) |
+| SHA-256 | `1f640604e51ee6bb45f927650f75e813e6b2171b6a2cbf03b7ac58109f8ed863` |
+| Package | `com.royalerl.android` v1.3 (versionCode 4) |
 | minSdk / targetSdk | 26 / 36 (Android 16) |
 | Signing | debug key `CN=Android Debug`, v2 + v3, verified with `apksigner verify` |
 | Contents | Java bytecode + resources only (aapt2 → javac 17 → d8 → zip → apksigner); **no Gradle, no AndroidX, no Maven, no downloads** |
@@ -44,11 +44,14 @@ or a file manager.
 - `POST /frame` (JPEG) → 200 with state + action; `GET /status` → frames, fps, RAM, policy audit, explicit `enemy_detector: disabled`, `tower_ocr: unavailable`.
 - Malformed JPEG → 422 JSON, empty body → 422 JSON, `/stop` → 200 `running: false`, frame after stop → 409.
 
-**Test suite:** 21 tests passed with 0 failures/skips before two RAM-parser tests were added. The parser helper and Python syntax were checked after that change; the full 23-test suite was not rerun in the final sandbox because PyTorch was unavailable there.
+**Current parity work (not an end-to-end pass)**
+- Added original-state anchor classification, optional calls into the original EasyOCR/YOLOv9 loading/inference path, legacy reward terms, and bounded in-memory episode recording with original terminal crown scoring. The OCR/YOLO runtime is opt-in (`ROYALERL_FULL_VISION=1`) because Termux compatibility is unverified. Episode training is explicitly **not run**; no adaptive weights/replay buffer are saved.
+- The original 21-test suite passed earlier. Two RAM-parser and two parity tests were added later. Current total is 25; the full suite was not rerun because this sandbox no longer has PyTorch/Pillow/NumPy. Direct reward/episode smoke assertions, `compileall`, and `git diff --check` passed. Physical Termux/phone validation is still required.
 
 **APK**
-- Rebuilt as v1.2 from `tools/android/build_apk.sh` with SDK 37 platform + build-tools 36.1.0 + JDK 17; `apksigner verify` passes (v2/v3). The native tap mapper now uses the detected `state.window.box` for both card and placement taps, falling back to full-screen only when no anchor window exists.
-- API audit (`tools/android/resolve_refs.py`): **131 framework references, 0 newer than minSdk 26** (7 benign unresolved: `Image/ImageReader.close`, `TextUtils$SimpleStringSplitter.hasNext/setString`, `CheckBox.isChecked/setChecked`, `LinearLayout.addView(View,LayoutParams)`).
+- Rebuilt as v1.3 (versionCode 4) from `tools/android/build_apk.sh` with SDK 37 platform + build-tools 36.1.0 + JDK 17. `apksigner verify` passes (v2/v3), `unzip -t` is clean, `minSdk 26`, `targetSdk 36`.
+- Changed MainActivity so taps are disabled on every fresh app launch regardless of an older saved preference; users must explicitly opt in again. APK contains Android Java/resources only; new Python backend parity changes must be obtained separately in Termux.
+- API audit (`tools/android/resolve_refs.py`): **130 framework references, 0 newer than minSdk 26** (7 unresolved framework lookups: `Image/ImageReader.close`, `TextUtils$SimpleStringSplitter.hasNext/setString`, `CheckBox.isChecked/setChecked`, `LinearLayout.addView(View,LayoutParams)`).
 
 ## 3. Findings that changed the code (found by testing, not assumed)
 
@@ -61,21 +64,20 @@ or a file manager.
 ## 4. Failed / not verified — stated precisely
 
 - The original model/inference test suite passed. A Termux installer diagnostic typo (`PIL.Image.__module__`) was found during device setup and fixed; its syntax and package-version output were checked. No failing test or skipped test was observed in the original 21-test run.
-- **Device testing (user-provided Xiaomi screenshots):** Termux imports succeed; both models loaded on CPU; MediaProjection is active at 1080×2400; frames produce decisions. The screenshot shows the Accessibility service still off, so actual tap dispatch has not yet been verified. The old full-screen tap transform was observed to place cards at the wrong location; the v1.2 window-aware mapping still needs on-device verification. Game updates and battery/thermal behaviour remain unverified.
+- **Device testing:** earlier user-provided Xiaomi screenshots confirmed Termux imports, both base models loaded, MediaProjection frames reached inference, and the user separately resolved Accessibility. The new v1.3 fresh-launch tap-off behavior, updated backend screen classification, OCR/YOLO path, reward recorder, and any actual tap dispatch have not been tested on the device. The window-aware mapping still needs user verification; game updates and battery/thermal behavior remain unverified.
 - **The shipped policy is degenerate.** Audited with real weights: every tested state selects index **712** and the logits do not move by even `0.0` for elixir 0→10, tower-health and hand one-hot probes — cause: `embed_timestep` (0.80) dwarfs `embed_state` (0.022). Both `rl_agent.pt` and `rl_agent_final.pt` behave identically. The app therefore plays only slot 1 at a fixed position whenever elixir ≥ 3. This is the checkpoint's behaviour, not a loading bug, and it is reported, not hidden.
 - **Termux PyTorch varies by package snapshot.** The live Xiaomi/Termux environment reported Python 3.13.13, torch 2.11.0, torchvision 0.27.0, NumPy 2.4.4 and Pillow 12.2.0; imports succeeded. Model loading later succeeded after freeing RAM. The installer now reports actual package versions rather than assuming a fixed ABI.
-- `enemy_boundary_detector.pt` stays disabled: it is a pickled YOLO training object (`weights_only=True` → `UnpicklingError`), not a state_dict.
-- Tower OCR stays unavailable (the original used EasyOCR).
+- YOLO/EasyOCR adapters now invoke the original desktop loading path only under `ROYALERL_FULL_VISION=1`; this mode has not been tested on Termux. Default mode leaves both data sources unavailable. The YOLO checkpoint is a pickled custom object, not a state_dict, and requires the original Torch Hub implementation.
 
 ## 5. Unsupported features (explicit)
 
 | Feature | Status | Reason |
 | --- | --- | --- |
-| Enemy detection | **Disabled** | `enemy_boundary_detector.pt` is a pickled YOLO object; `enemies` is always `[]`, state fields stay zero, and `/status` says so. |
-| Tower OCR / tower health | **Unavailable** | EasyOCR is not Android-ready; `ocr_data` keys stay `None` and are never invented. |
-| Six-tower state, battle timer | **Unavailable** | Derived from OCR; flows through as zeros/`None`. |
-| Reward-based online learning | **Not run** | Inference-only port; training scripts untouched. |
-| Menu navigation | **Not implemented** | The app captures frames while you are already in a battle. |
+| Enemy detection | **Optional, unverified** | Connected to the original Torch Hub YOLOv9 loader under `ROYALERL_FULL_VISION=1`; default off; Termux inference has not been tested. |
+| Tower OCR / tower health | **Optional, unverified** | Connected to original EasyOCR regions under full-vision mode; dependency/model compatibility and accuracy on device not established. |
+| Six-tower state, battle timer | **Partial** | Tower fields can flow from OCR; battle timer OCR is read but not added as a model state dimension, matching the original state vector. Full-vision runtime unverified. |
+| Reward-based online learning | **Reward/trajectory collection only** | Original reward and terminal outcome terms are ported; training, replay persistence and adaptive checkpoint updates are not implemented or validated. |
+| Menu navigation | **Not implemented** | Screen states are classified, but Android does not autonomously tap menu/result controls. |
 | Landscape / reskinned UI | **Unverified** | Mapping assumes portrait with the legacy battle anchor visible. |
 
 ## 6. Termux quick start

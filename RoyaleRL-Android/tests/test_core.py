@@ -326,6 +326,41 @@ class PolicyAuditTests(unittest.TestCase):
         self.assertIsNone(decode_action(CARD_COUNT * GRID_SIZE, state))
 
 
+class LegacyLearningParityTests(unittest.TestCase):
+    def test_reward_matches_original_tower_enemy_and_king_terms(self):
+        from backend.legacy_learning import calculate_reward, terminal_reward
+        last = {
+            "ocr_data": {"ptl": "2534", "ptr": "2534", "tk": None,
+                         "pbl": "2534", "pbr": "2534", "bk": "4008"},
+            "enemies": [{}, {}, {}, {}],
+        }
+        current = {
+            "ocr_data": {"ptl": "1267", "ptr": None, "tk": "4008",
+                         "pbl": "1267", "pbr": "2534", "bk": "4008"},
+            "enemies": [{}, {}],
+        }
+        # +0.5 enemy tower damage, -0.5 friendly tower damage, +0.2 for two
+        # fewer detections, and -0.5 for early King activation = -0.3.
+        self.assertAlmostEqual(calculate_reward(last, current), -0.3, places=6)
+        self.assertEqual(terminal_reward(2, 1), 1.0)
+        self.assertEqual(terminal_reward(0, 1), -1.0)
+        self.assertEqual(terminal_reward(1, 1), 0.0)
+        self.assertIsNone(terminal_reward(None, 1))
+
+    def test_episode_recorder_collects_transitions_but_does_not_claim_training(self):
+        from backend.legacy_learning import EpisodeRecorder
+        recorder = EpisodeRecorder()
+        state = {"screen": "IN_BATTLE", "ocr_data": {}, "enemies": []}
+        action = {"action": "play_card", "card_slot": 0, "position": [10, 20]}
+        self.assertIsNone(recorder.observe(state, action))
+        next_state = {"screen": "IN_BATTLE", "ocr_data": {}, "enemies": []}
+        self.assertIsNone(recorder.observe(next_state, action))
+        summary = recorder.observe({"screen": "POST_BATTLE"}, None)
+        self.assertEqual(summary["steps"], 1)
+        self.assertEqual(summary["training"], "not run; bounded on-device trainer not yet validated")
+        self.assertEqual(len(recorder.completed), 1)
+
+
 class DecisionCycleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

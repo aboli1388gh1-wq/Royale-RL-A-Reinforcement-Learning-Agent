@@ -5,6 +5,7 @@ Binds to loopback only. Endpoints:
     GET  /health   -> liveness
     GET  /status   -> models, device, fps, last frame, policy audit, errors
     POST /start    -> strict CPU load of the original checkpoints + policy audit
+                     (optional original OCR/YOLO when ROYALERL_FULL_VISION=1)
     POST /stop     -> stop accepting frames (models stay in memory)
     POST /frame    -> one JPEG frame -> state + action
 """
@@ -49,6 +50,8 @@ class InferenceService:
         self.last_frame_at = None
         self.started_at = time.time()
         self.policy_audit = None
+        self.original_vision = None
+        self.vision_status = "not loaded"
         self.last_decision = None
         self.last_state = None
         self.frames_processed = 0
@@ -108,7 +111,18 @@ class InferenceService:
                 except Exception as exc:
                     self.card_status = f"error: {type(exc).__name__}: {exc}"
                     raise
-                self.processor = FrameProcessor(rl, classifier, names)
+
+                full_vision = os.getenv("ROYALERL_FULL_VISION", "0").strip().lower() not in ("0", "false", "no", "off")
+                original_vision = None
+                if full_vision:
+                    self.vision_status = "loading original EasyOCR + YOLOv9"
+                    from .legacy_vision import OriginalVisionExtras
+                    original_vision = OriginalVisionExtras(MODEL_DIR)
+                    self.vision_status = "original EasyOCR + YOLOv9 active"
+                else:
+                    self.vision_status = "disabled by ROYALERL_FULL_VISION=0"
+                self.original_vision = original_vision
+                self.processor = FrameProcessor(rl, classifier, names, original_vision=original_vision)
                 if run_audit:
                     try:
                         self.policy_audit = audit_policy(rl)
@@ -119,6 +133,8 @@ class InferenceService:
                 LOG.info("Both original model state_dicts loaded strictly on CPU")
             except Exception as exc:
                 self.error = f"{type(exc).__name__}: {exc}"
+                if self.vision_status.startswith("loading original"):
+                    self.vision_status = f"error: {type(exc).__name__}: {exc}"
                 self.processor = None
                 self.running = False
                 LOG.exception("Model initialization failed")
@@ -203,9 +219,18 @@ class InferenceService:
                 "capture": "frames received" if self.last_frame_at else "awaiting native app permission/frame",
                 "window": (self.last_state or {}).get("window"),
                 "last_decision": self.last_decision,
+                "learning": {
+                    "mode": "reward/trajectory collection only; training disabled pending Android validation",
+                    "completed_episodes": (len(self.processor.episode_recorder.completed)
+                                           if self.processor else 0),
+                    "last_episode": self.processor.last_episode if self.processor else None,
+                },
                 "policy": policy,
-                "enemy_detector": "disabled (the checkpoint is a pickled YOLO object, not a state_dict)",
-                "tower_ocr": "unavailable (the original used EasyOCR)",
+                "vision": self.vision_status,
+                "enemy_detector": ("active: original YOLOv9 checkpoint" if self.original_vision
+                                   else "disabled: full original vision is not loaded"),
+                "tower_ocr": ("active: original EasyOCR" if self.original_vision
+                              else "unavailable: full original vision is not loaded"),
             }
 
 

@@ -59,30 +59,39 @@ class GameStateManager:
         self.last_state = None
         self.elixir_tracker = ElixirTracker()
 
-    def construct(self, hand, elixir, *, enemies=None, elixir_status="not recognized",
-                  window=None, now: float | None = None):
+    def construct(self, hand, elixir, *, enemies=None, ocr_data=None,
+                  elixir_status="not recognized", window=None,
+                  vision_status=None, screen_state=None, now: float | None = None):
         import time
 
         now = time.monotonic() if now is None else now
         tracker = self.elixir_tracker
-        # The hand is only visible while a match is running, so a recognised
-        # hand is the same "hand detected" trigger the original code used.
-        if any(hand):
+        authoritative_outside = screen_state in {
+            "MAIN_MENU", "POST_BATTLE", "POST_BATTLE_2", "LUCKY_BOX"
+        }
+        if authoritative_outside or (screen_state == "UNKNOWN" and not any(hand)):
+            tracker.reset()
+        # The hand is only a reliable battle signal when an explicit result/menu
+        # anchor was not found.
+        if any(hand) and not authoritative_outside:
             tracker.start()
         tracker.update(now)
         tracker.sync(elixir)
         value = round(tracker.current, 1) if tracker.tracking else 0.0
         state = {
-            "screen": "IN_BATTLE" if any(hand) else "NOT_IN_BATTLE",
+            "screen": (screen_state if screen_state and screen_state != "UNKNOWN"
+                       else ("IN_BATTLE" if any(hand) else
+                             ("UNKNOWN" if screen_state == "UNKNOWN" else "NOT_IN_BATTLE"))),
             "hand": list(hand[:4]),
             "elixir": value,
             "elixir_source": "template + regenerated tracker" if elixir is not None
                              else ("regenerated tracker" if tracker.tracking else "not recognized"),
-            "ocr_data": {key: None for key in self.OCR_KEYS},
+            "ocr_data": (dict(ocr_data) if ocr_data is not None
+                         else {key: None for key in self.OCR_KEYS}),
             "enemies": list(enemies or []),
             "vision_status": {
-                "tower_ocr": "unavailable: the original EasyOCR path is not Android-ready, so tower health stays None",
-                "enemy_detection": "disabled: enemy_boundary_detector.pt is a pickled YOLO training object, not a loadable state_dict",
+                "tower_ocr": (vision_status or {}).get("tower_ocr", "unavailable"),
+                "enemy_detection": (vision_status or {}).get("enemy_detection", "unavailable"),
                 "elixir": elixir_status,
                 "window": (window or {}).get("method", "full-screen fallback"),
             },

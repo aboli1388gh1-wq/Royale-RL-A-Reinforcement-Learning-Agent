@@ -1,21 +1,14 @@
-"""Pillow/NumPy image path; no desktop capture or OpenCV dependency.
+"""Android frame processing using original models and game assets.
 
-Everything here runs on CPU with NumPy + Pillow only, because Termux ships those
-as native packages and OpenCV/EasyOCR are not practical on Android.
+The default portable path uses CPU NumPy/Pillow, the trained card classifier,
+and original elixir templates. ``ROYALERL_FULL_VISION=1`` additionally loads
+EasyOCR and the original YOLOv9 checkpoint via ``legacy_vision``. Those runtime
+dependencies are optional because their Termux compatibility and memory cost
+remain unverified. When they are not loaded, tower/enemy fields remain
+explicitly unavailable, never guessed.
 
-Two vision sources are real, original assets:
-
-* ``sorted_data/cards/*``  -> MobileNetV2 hand classifier (trained checkpoint)
-* ``sorted_data/elixir/*`` -> 0..10 elixir templates
-
-Tower health numbers would need OCR (the original used EasyOCR). That path is
-not available, so tower fields stay ``None`` and are reported as unavailable
-rather than invented.
-
-New in this revision: the game window is located with the original anchor
-images in ``sorted_data/anchors`` and all legacy coordinates are mapped through
-that window instead of blindly stretching the whole display. If no anchor is
-found, the mapper falls back to the full-screen stretch and says so.
+Game-window and screen-state anchors are taken from ``sorted_data/anchors``;
+coordinates are mapped onto the legacy 565x1007 plane and back to the capture.
 """
 from __future__ import annotations
 
@@ -43,6 +36,13 @@ ELIXIR_DEFAULT_THRESHOLD = 0.80
 # weak, easily faked correlation, so it needs a high threshold. The "Battle"
 # button is a high-detail image and is reliable on the main menu.
 GAME_WINDOW_ANCHORS = (("battle_anchor.PNG", 0.62), ("game_anchor.PNG", 0.93))
+SCREEN_STATE_ANCHORS = (
+    ("IN_BATTLE", "game_anchor.PNG", 0.93),
+    ("MAIN_MENU", "battle_anchor.PNG", 0.62),
+    ("POST_BATTLE", "ok_anchor.PNG", 0.82),
+    ("POST_BATTLE_2", "ok_anchor2.PNG", 0.82),
+    ("LUCKY_BOX", "luckybox2.PNG", 0.82),
+)
 # NOTE: bluecrowns.PNG / redcrowns.PNG are kept in the repository but are not used
 # for window bounds: in grayscale the blue template matches the red strip at 0.97,
 # so the two edges cannot be told apart. The game area is the full screen width.
@@ -272,6 +272,66 @@ def detect_game_window(frame: Image.Image, min_score: float = 0.62) -> GameWindo
     return GameWindowMapper(left, top, right, bottom, method=f"anchor: {name}", score=score)
 
 
+def classify_game_screen(frame: Image.Image, mapper: GameWindowMapper | None = None) -> dict:
+    """Classify the original menu/battle/result screens using legacy anchors."""
+    reference = (mapper or GameWindowMapper()).to_reference(frame)
+    gray = np.asarray(reference.convert("L"), dtype=np.float32)
+    best = None
+    for state, filename, threshold in SCREEN_STATE_ANCHORS:
+        path = ANCHOR_DIR / filename
+        if not path.is_file():
+            continue
+        template = _gray_template(str(path))
+        match = _match_template(gray, template, threshold)
+        if match is not None and (best is None or match[0] > best[0]):
+            best = (match[0], state, filename)
+    if best is None:
+        return {"state": "UNKNOWN", "anchor": None, "score": None}
+    return {"state": best[1], "anchor": best[2], "score": round(float(best[0]), 3)}
+
+
+def _count_template_matches(region: np.ndarray, template: np.ndarray, threshold: float = 0.90) -> int:
+    scores = _correlate(region, template)
+    if scores is None:
+        return 0
+    ys, xs = np.where(scores >= threshold)
+    if not len(xs):
+        return 0
+    order = np.argsort(scores[ys, xs])[::-1]
+    th, tw = template.shape
+    kept = []
+    for index in order:
+        x, y = int(xs[index]), int(ys[index])
+        box = (x, y, x + tw, y + th)
+        duplicate = False
+        for old in kept:
+            ix1, iy1 = max(box[0], old[0]), max(box[1], old[1])
+            ix2, iy2 = min(box[2], old[2]), min(box[3], old[3])
+            intersection = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+            area = (box[2] - box[0]) * (box[3] - box[1])
+            old_area = (old[2] - old[0]) * (old[3] - old[1])
+            union = area + old_area - intersection
+            if union and intersection / union > 0.3:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(box)
+    return len(kept)
+
+
+def count_battle_crowns(frame: Image.Image) -> dict | None:
+    """Count filled blue crowns on each side, matching the original result path."""
+    path = ANCHOR_DIR / "bluecrowns.PNG"
+    if not path.is_file():
+        return None
+    gray = np.asarray(frame.convert("L"), dtype=np.float32)
+    template = _gray_template(str(path))
+    split = int(gray.shape[0] * 0.40)
+    opponent = _count_template_matches(gray[:split, :], template)
+    player = _count_template_matches(gray[split:, :], template)
+    return {"player": player, "opponent": opponent}
+
+
 # ------------------------------------------------------------------- cards ---
 
 def crop_cards(frame: Image.Image, mapper: GameWindowMapper | None = None) -> list[Image.Image]:
@@ -370,7 +430,8 @@ def read_elixir(frame: Image.Image, mapper: GameWindowMapper | None = None,
 class FrameProcessor:
     """One reusable inference path, with models loaded exactly once per process."""
 
-    def __init__(self, rl_model, card_model, class_names, use_anchor_detection: bool = True):
+    def __init__(self, rl_model, card_model, class_names, use_anchor_detection: bool = True,
+                 original_vision=None):
         self.rl_model = rl_model
         self.card_model = card_model
         self.class_names = list(class_names)
@@ -380,7 +441,11 @@ class FrameProcessor:
         self.last_cycle_ms = 0.0
         self.last_window = None
         self.use_anchor_detection = use_anchor_detection
+        self.original_vision = original_vision
         self.state_manager = GameStateManager()
+        from .legacy_learning import EpisodeRecorder
+        self.episode_recorder = EpisodeRecorder()
+        self.last_episode = None
         if rl_model is not None:
             from .agent_logic import DecisionRuntime
             self.agent_runtime = DecisionRuntime(rl_model)
@@ -393,14 +458,48 @@ class FrameProcessor:
     def build_state(self, frame: Image.Image, mapper: GameWindowMapper | None = None) -> dict:
         hand, confidence = self.infer_cards(frame, mapper)
         visual_elixir = read_elixir(frame, mapper)
-        window = (mapper or GameWindowMapper()).as_dict()
+        active_mapper = mapper or GameWindowMapper()
+        window = active_mapper.as_dict()
+        screen_info = classify_game_screen(frame, active_mapper)
+        # A recognisable hand is an independent in-battle signal when no
+        # authoritative result screen was matched (anchor-free synthetic/device
+        # frames may otherwise remain UNKNOWN or inherit a menu match).
+        visible_cards = sum(card is not None and score >= 0.65
+                            for card, score in zip(hand, confidence))
+        if screen_info["state"] in {"MAIN_MENU", "UNKNOWN", "IN_BATTLE"} and visible_cards >= 3:
+            screen_info = {"state": "IN_BATTLE", "anchor": "visible_hand", "score": None}
+        ocr_data, enemies = None, []
+        vision_status = {
+            "tower_ocr": "unavailable: full original vision dependencies are not loaded",
+            "enemy_detection": "unavailable: full original vision dependencies are not loaded",
+        }
+        if self.original_vision is not None and screen_info["state"] == "IN_BATTLE":
+            reference_frame = active_mapper.to_reference(frame)
+            ocr_data, enemies = self.original_vision.analyze(reference_frame)
+            vision_status = {
+                "tower_ocr": "EasyOCR active (original OCR regions)",
+                "enemy_detection": "YOLOv9 active (original checkpoint)",
+            }
+        elif self.original_vision is not None:
+            vision_status = {
+                "tower_ocr": "loaded; idle outside an identified battle",
+                "enemy_detection": "loaded; idle outside an identified battle",
+            }
         state = self.state_manager.construct(
             hand,
             visual_elixir,
-            enemies=[],
+            enemies=enemies,
+            ocr_data=ocr_data,
             elixir_status="template" if visual_elixir is not None else "not recognized",
             window=window,
+            vision_status=vision_status,
+            screen_state=screen_info["state"],
         )
+        if screen_info["state"] in {"POST_BATTLE", "POST_BATTLE_2", "LUCKY_BOX"}:
+            state["screen_anchor"] = {**screen_info,
+                                      "crowns": count_battle_crowns(active_mapper.to_reference(frame))}
+        else:
+            state["screen_anchor"] = screen_info
         state["card_confidence"] = confidence
         state["window"] = window
         return state
@@ -413,7 +512,11 @@ class FrameProcessor:
         start = time.perf_counter()
         mapper = detect_game_window(frame) if self.use_anchor_detection else GameWindowMapper()
         state = self.build_state(frame, mapper)
-        action = infer_action(self.rl_model, state, self.agent_runtime)
+        action = (infer_action(self.rl_model, state, self.agent_runtime)
+                  if state["screen"] == "IN_BATTLE" else None)
+        episode_summary = self.episode_recorder.observe(state, action)
+        if episode_summary is not None:
+            self.last_episode = episode_summary
         elapsed = max(time.perf_counter() - start, 1e-6)
         self.frame_count += 1
         self.last_cycle_ms = round(elapsed * 1000.0, 1)
