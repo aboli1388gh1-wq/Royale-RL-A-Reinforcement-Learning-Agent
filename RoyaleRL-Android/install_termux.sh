@@ -11,9 +11,10 @@ cd "$(dirname "$0")"
 # Use Termux's own Python and native packages together. Package versions and
 # Python ABIs vary over time; verify imports under the actual installed runtime
 # rather than assuming a fixed Python version or using pip's manylinux wheels.
-echo "Updating Termux packages and installing native CPU inference dependencies."
+# Do not run `pkg upgrade` here: it can redownload/upgrade the whole Termux
+# environment every time this setup script is rerun.
+echo "Refreshing package metadata and installing missing native CPU dependencies."
 pkg update
-pkg upgrade -y
 pkg install -y git python python-numpy python-pillow python-torch python-torchvision
 
 # Ensure native Termux builds can import before creating the venv.
