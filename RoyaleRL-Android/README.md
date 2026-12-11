@@ -4,7 +4,7 @@ This is an Android-oriented runtime for the existing `RoyaleRL` project. It keep
 
 > **Honest compatibility status (verified 2026-12-11):**
 > * The Python backend was executed here on **CPython 3.13.13 + torch 2.9.1 + torchvision 0.24.1, `torch.cuda.is_available() == False`**, built from source on x86-64. Both original checkpoints load strictly, CPU inference runs, and a real frame reaches a decoded action. **21/21 tests pass with 0 skipped** (`python -m unittest discover -s tests -v`).
-> * **Termux package compatibility varies by repository snapshot.** A live Termux install on 2026-12-11 used Python 3.13.13, `python-torch` 2.11.0 and `python-torchvision` 0.27.0; imports succeeded. Use Termux's native packages and verify the actual imports with `install_termux.sh`; do not assume a fixed Python ABI or install pip manylinux/CUDA wheels on Android. Model loading on this device was separately blocked by low available RAM, so end-to-end Android inference remains unverified.
+> * **Termux package compatibility varies by repository snapshot.** A live Termux install on 2026-12-11 used Python 3.13.13, `python-torch` 2.11.0 and `python-torchvision` 0.27.0; imports succeeded. Use Termux's native packages and verify the actual imports with `install_termux.sh`; do not assume a fixed Python ABI or install pip manylinux/CUDA wheels on Android. After RAM was freed, user-provided Xiaomi screenshots confirmed both models loaded and frames produced decisions. Accessibility tapping was still off in the screenshot, and the v1.2 coordinate fix has not yet been tried on-device.
 > * The APK is built, signed and signature-verified here, and its minimum-SDK usage was audited. **It has not been run on a physical device**: this environment has no emulator, no `adb`, no ARM64 Android runtime and no screen to capture. Everything below distinguishes what was measured from what still needs a device.
 
 ## Repository changes and preserved files
@@ -88,13 +88,13 @@ Verified local build:
 ```sh
 ANDROID_SDK=/path/to/sdk JDK=/path/to/jdk-17 bash tools/android/build_apk.sh
 # -> build/outputs/apk/debug/app-debug.apk
-#    sha256 ef3b10bdd42bbf838a7b31d1bfb8685981b9321d57c4fcc83185cf44827dec98, 33,831 bytes
+#    sha256 6fd1bb8ddd2efe43d576581495069d5c0b3acf2281c2b64eb76935cf20715868, 33,831 bytes
 python3 tools/android/resolve_refs.py build/outputs/apk/debug/app-debug.apk \
     --api-versions "$ANDROID_SDK/platforms/android-36/data/api-versions.xml"
 #    framework references checked: 131 | newer than minSdk 26: 0
 ```
 
-The APK is signed with the standard debug key (`CN=Android Debug`) using v1+v2+v3 schemes and reports `minSdkVersion 26`, `targetSdkVersion 36`, `versionName 1.1`. It contains only Java bytecode and resources — the Python backend runs in Termux — so backend changes never require an APK rebuild.
+The debug APK is signed with a debug key (`CN=Android Debug`) using v2+v3 schemes and reports `minSdkVersion 26`, `targetSdkVersion 36`, `versionName 1.2`. It contains only Java bytecode and resources — the Python backend runs in Termux — so backend-only changes do not require an APK rebuild. This build maps reference coordinates through the detected game-window rectangle (including the status-bar offset); full-screen scaling is used only when no anchor is found. Because debug signing keys can differ between builds, uninstall an older copy first if Android reports a signature conflict.
 
 ```sh
 cd RoyaleRL-Android/android
@@ -112,7 +112,7 @@ From `RoyaleRL-Android`:
 python -m unittest discover -s tests -v
 ```
 
-Measured result on CPython 3.13.13 / torch 2.9.1 / torchvision 0.24.1 (CPU): **21 tests, 21 passed, 0 failed, 0 skipped, 6.4 s**. Nothing is skipped silently: if PyTorch is missing the model tests fail with an explicit message instead of reporting success.
+The original suite measured **21 passed, 0 failed, 0 skipped** on CPython 3.13.13 / torch 2.9.1 / torchvision 0.24.1 (CPU). Two RAM-parser tests were added afterwards and their helper was smoke-checked; the full 23-test suite was not rerun in the final sandbox because it no longer had PyTorch installed. No tests are silently skipped when PyTorch is missing.
 
 What the suite actually does:
 

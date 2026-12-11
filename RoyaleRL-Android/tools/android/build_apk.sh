@@ -75,8 +75,8 @@ log "JDK          $("$JAVA" -version 2>&1 | head -1)"
 
 MIN_SDK=26
 TARGET_SDK=36
-VERSION_CODE=2
-VERSION_NAME="1.1"
+VERSION_CODE=3
+VERSION_NAME="1.2"
 
 # --------------------------------------------------------------- clean build --
 rm -rf "$BUILD"

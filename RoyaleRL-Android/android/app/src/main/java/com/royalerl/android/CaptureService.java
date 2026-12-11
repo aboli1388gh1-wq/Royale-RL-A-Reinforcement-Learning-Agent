@@ -190,6 +190,9 @@ public class CaptureService extends Service {
             JSONObject response = new JSONObject(new String(body, "UTF-8"));
             logcat("frame_ok fps=" + response.optDouble("fps", 0.0) + " latencyMs=" + latency);
 
+            JSONObject state = response.optJSONObject("state");
+            JSONObject window = state == null ? null : state.optJSONObject("window");
+            JSONArray windowBox = window == null ? null : window.optJSONArray("box");
             JSONObject action = response.optJSONObject("action");
             if (action != null) {
                 log("Decision: card=" + action.optString("card", "?")
@@ -197,7 +200,7 @@ public class CaptureService extends Service {
                     + " grid=" + action.optInt("grid_index", -1)
                     + " elixir=" + action.optDouble("elixir", 0.0));
                 if (allowTap) {
-                    performAction(action, acquired.getWidth(), acquired.getHeight());
+                    performAction(action, acquired.getWidth(), acquired.getHeight(), windowBox);
                 } else {
                     log("Tap suppressed: automatic taps are disabled in the app");
                 }
@@ -213,11 +216,33 @@ public class CaptureService extends Service {
         }
     }
 
-    /**
-     * Backend coordinates use the legacy 565x1007 reference plane; the capture is
-     * the full display, so a uniform scale maps one onto the other.
-     */
-    private void performAction(JSONObject action, int screenWidth, int screenHeight) {
+    /** Map legacy reference coordinates through the detected game window, if available. */
+    private int[] mapReferencePoint(double x, double y, int screenWidth, int screenHeight,
+                                    JSONArray windowBox) {
+        if (windowBox != null && windowBox.length() >= 4
+            && !windowBox.isNull(0) && !windowBox.isNull(1)
+            && !windowBox.isNull(2) && !windowBox.isNull(3)) {
+            int left = windowBox.optInt(0, -1);
+            int top = windowBox.optInt(1, -1);
+            int right = windowBox.optInt(2, -1);
+            int bottom = windowBox.optInt(3, -1);
+            if (left >= 0 && top >= 0 && right > left && bottom > top
+                && right <= screenWidth && bottom <= screenHeight) {
+                return new int[] {
+                    (int) Math.round(left + x * (right - left) / REFERENCE_WIDTH),
+                    (int) Math.round(top + y * (bottom - top) / REFERENCE_HEIGHT)
+                };
+            }
+        }
+        // No anchor was found: keep the established full-screen fallback mapping.
+        return new int[] {
+            (int) Math.round(x * screenWidth / REFERENCE_WIDTH),
+            (int) Math.round(y * screenHeight / REFERENCE_HEIGHT)
+        };
+    }
+
+    private void performAction(JSONObject action, int screenWidth, int screenHeight,
+                               JSONArray windowBox) {
         int slot = action.optInt("card_slot", -1);
         JSONArray position = action.optJSONArray("position");
         if (slot < 0 || slot > 3 || position == null || position.length() < 2) {
@@ -229,10 +254,14 @@ public class CaptureService extends Service {
             return;
         }
         int[] card = CARD_BOXES[slot];
-        int cardX = (int) ((card[0] + card[2] / 2.0) * screenWidth / REFERENCE_WIDTH);
-        int cardY = (int) ((card[1] + card[3] / 2.0) * screenHeight / REFERENCE_HEIGHT);
-        int targetX = (int) (position.optDouble(0, -1) * screenWidth / REFERENCE_WIDTH);
-        int targetY = (int) (position.optDouble(1, -1) * screenHeight / REFERENCE_HEIGHT);
+        int[] cardCenter = mapReferencePoint(card[0] + card[2] / 2.0,
+            card[1] + card[3] / 2.0, screenWidth, screenHeight, windowBox);
+        int[] target = mapReferencePoint(position.optDouble(0, -1), position.optDouble(1, -1),
+            screenWidth, screenHeight, windowBox);
+        int cardX = cardCenter[0];
+        int cardY = cardCenter[1];
+        int targetX = target[0];
+        int targetY = target[1];
         if (cardX < 0 || cardX >= screenWidth || cardY < 0 || cardY >= screenHeight
             || targetX < 0 || targetX >= screenWidth || targetY < 0 || targetY >= screenHeight) {
             log("Tap refused: coordinates outside the captured screen");
