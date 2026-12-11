@@ -74,7 +74,7 @@ The first `POST /start` is intentionally triggered by the Android app so model l
 
 ## Build the native APK
 
-Build on a machine with Android SDK Platform 36, JDK 17, and Gradle 8.11+ (or a compatible Gradle installation), with Android SDK licenses accepted. `android/` contains the complete Gradle source project; no Gradle wrapper binary is vendored.
+A debug APK is built by the **Android debug APK** GitHub Actions workflow. Download its `RoyaleRL-Android-debug-apk` artifact from the successful run at [Actions](https://github.com/aboli1388gh1-wq/Royale-RL-A-Reinforcement-Learning-Agent/actions/workflows/android-apk.yml). This confirms compilation only; it is not a physical-device test. To build locally, use Android SDK Platform 36, JDK 17, Gradle 8.14+, and accepted SDK licenses. `android/` contains the Gradle source project; no wrapper binary is vendored.
 
 ```sh
 cd RoyaleRL-Android/android
@@ -92,7 +92,7 @@ From `RoyaleRL-Android`:
 python -m unittest discover -s tests -v
 ```
 
-Image decoding/resizing/card crops, checkpoint architecture dimensions, and legacy-shaped state construction are independent tests. Model tests actually load the original files, assert CPU placement, run classifier inference, run RL inference, and exercise a full frame-to-decision cycle. They are skipped when PyTorch/torchvision cannot import; a skip is **not** a successful model test. On a properly configured Termux/device environment, rerun and require those tests to pass before treating the model path as verified. The actual APK must also be built and device-tested; this environment did not have an Android SDK/device.
+Image decoding/resizing/card crops, checkpoint architecture dimensions, and legacy-shaped state construction are independent tests. Model tests actually load the original files, assert CPU placement, run classifier inference, run RL inference, and exercise a full frame-to-decision cycle. They are skipped when PyTorch/torchvision cannot import; a skip is **not** a successful model test. On a properly configured Termux/device environment, rerun and require those tests to pass before treating the model path as verified. The debug APK compiles in GitHub Actions, but still needs installation and capture/tap testing on a physical Android 16 device.
 
 ## Data and safety
 

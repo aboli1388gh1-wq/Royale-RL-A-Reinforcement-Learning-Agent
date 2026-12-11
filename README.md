@@ -2,7 +2,7 @@
 
 ## Android / Termux implementation
 
-An Android-oriented companion implementation is in [`RoyaleRL-Android/`](RoyaleRL-Android/README.md). It provides a native Android MediaProjection UI, a local Termux HTTP inference bridge, CPU-only model loading code, Android build sources, and tests. The original checkpoint files remain in `RoyaleRL/` and are reused in place. Read its compatibility notes before installation: standard Termux Python 3.13 ARM64 does not have a guaranteed upstream PyTorch/torchvision wheel, the enemy detector is disabled pending a portable export, and actual model/device tests must pass before describing it as fully functional.
+An Android-oriented companion implementation is in [`RoyaleRL-Android/`](RoyaleRL-Android/README.md). It provides a native Android MediaProjection UI, a local Termux HTTP inference bridge, CPU-only model loading code, Android build sources, and tests. The original checkpoint files remain in `RoyaleRL/` and are reused in place. A debug APK compiles through GitHub Actions; it has not been device-tested. Read the compatibility notes before installation: use Termux-native PyTorch/torchvision packages compatible with the installed Python ABI, the enemy detector is disabled pending a portable export, and model tests must pass before describing gameplay as verified.
 
 The original desktop setup described below remains applicable only to the original desktop bot.
 
