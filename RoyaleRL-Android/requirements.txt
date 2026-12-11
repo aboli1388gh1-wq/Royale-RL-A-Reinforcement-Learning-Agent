@@ -1,0 +1,5 @@
+# Pure-Python runtime requirements for CPython 3.13.
+# On Termux, install the native python-numpy/python-pillow packages with pkg first;
+# pip wheels tagged for glibc/manylinux are not guaranteed to work on Android/bionic.
+numpy>=2.1,<3
+Pillow>=11.2,<13

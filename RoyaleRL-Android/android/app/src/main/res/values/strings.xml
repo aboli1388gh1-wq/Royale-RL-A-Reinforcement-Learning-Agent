@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">RoyaleRL Android</string>
+    <string name="accessibility_description">Performs the card and board taps selected by your local RoyaleRL agent. Only active after you press Start.</string>
+</resources>

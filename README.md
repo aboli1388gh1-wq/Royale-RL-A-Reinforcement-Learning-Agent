@@ -1,5 +1,11 @@
 # Clash Royale AI Bot
 
+## Android / Termux implementation
+
+An Android-oriented companion implementation is in [`RoyaleRL-Android/`](RoyaleRL-Android/README.md). It provides a native Android MediaProjection UI, a local Termux HTTP inference bridge, CPU-only model loading code, Android build sources, and tests. The original checkpoint files remain in `RoyaleRL/` and are reused in place. Read its compatibility notes before installation: standard Termux Python 3.13 ARM64 does not have a guaranteed upstream PyTorch/torchvision wheel, the enemy detector is disabled pending a portable export, and actual model/device tests must pass before describing it as fully functional.
+
+The original desktop setup described below remains applicable only to the original desktop bot.
+
 This project is a sophisticated AI bot that learns to play the game Clash Royale through reinforcement learning. It uses real-time computer vision to understand the game state and a Decision Transformer model to make strategic decisions.
 
 ## Features
