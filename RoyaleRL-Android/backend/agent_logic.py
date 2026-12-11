@@ -48,6 +48,7 @@ def flatten_state(state: dict) -> np.ndarray:
 
 class DecisionRuntime:
     """Reusable CPU input tensors for the serialized frame-inference worker."""
+
     def __init__(self, model):
         import torch
         self.model = model
@@ -67,14 +68,27 @@ class DecisionRuntime:
 
 
 def infer_action(model, state: dict, runtime: DecisionRuntime | None = None) -> dict | None:
-    """Run the original one-token, zero-history inference and decode its action."""
+    """Run the original one-token, zero-history inference and decode its action.
+
+    The returned dict is what the phone taps. Every rejection reason is logged by
+    the caller, so a "no action" is explainable rather than mysterious.
+    """
     vector = flatten_state(state)
     runtime = runtime or DecisionRuntime(model)
     selected = runtime.selected_index(vector)
+    decoded = decode_action(selected, state)
+    if decoded is None:
+        return None
+    decoded["raw_index"] = selected
+    return decoded
+
+
+def decode_action(selected: int, state: dict) -> dict | None:
+    """Map a raw action index to a playable card slot and screen position."""
     # The checkpoint output includes (NUM_CARD_TYPES + 1) grid groups. The last
     # category is the legacy no-op. Training stored card-slot numbers, so only
     # the first four groups can safely identify a hand slot.
-    if selected >= CARD_COUNT * GRID_SIZE:
+    if selected < 0 or selected >= CARD_COUNT * GRID_SIZE:
         return None
     slot, grid_index = divmod(selected, GRID_SIZE)
     hand = state.get("hand", [])
@@ -93,4 +107,5 @@ def infer_action(model, state: dict, runtime: DecisionRuntime | None = None) -> 
         "card": card,
         "position": [int(x_pct * width), int(y_pct * height)],
         "grid_index": grid_index,
+        "elixir": round(float(state.get("elixir", 0.0)), 2),
     }

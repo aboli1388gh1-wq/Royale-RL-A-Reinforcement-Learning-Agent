@@ -1,0 +1,294 @@
+package com.royalerl.android;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.PixelFormat;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.util.DisplayMetrics;
+import android.util.Log;
+import android.view.WindowManager;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+
+/**
+ * Captures the display with MediaProjection and posts JPEG frames to the local
+ * Termux backend. Nothing leaves the device: the target is 127.0.0.1.
+ *
+ * Android 14+ (and therefore 16) requires a foreground service with
+ * foregroundServiceType=mediaProjection to be running before the projection is
+ * used, so startForeground() happens first in onStartCommand().
+ */
+public class CaptureService extends Service {
+
+    static final String EXTRA_RESULT_CODE = "projection_result_code";
+    static final String EXTRA_RESULT_DATA = "projection_result_data";
+    static final String EXTRA_PORT = "backend_port";
+    static final String EXTRA_ALLOW_TAP = "allow_tap";
+    static final int TARGET_FPS = 2;
+
+    private static final String TAG = "RoyaleRL-Capture";
+    private static final String CHANNEL_ID = "royalerl_capture";
+    private static final int NOTIFICATION_ID = 711;
+    private static final long FRAME_INTERVAL_MS = 500L;
+    private static final int READ_TIMEOUT_MS = 60_000;
+    private static final int JPEG_QUALITY = 80;
+    private static final long TAP_GAP_MS = 220L;
+    private static final double REFERENCE_WIDTH = 565.0;
+    private static final double REFERENCE_HEIGHT = 1007.0;
+
+    /** Same slots as config.CARD_OFFSETS_WITH_SIZE in RoyaleRL/config.py. */
+    private static final int[][] CARD_BOXES = {
+        {130, 837, 93, 120},
+        {235, 837, 94, 119},
+        {342, 838, 93, 118},
+        {447, 836, 95, 120},
+    };
+
+    private MediaProjection projection;
+    private MediaProjection.Callback projectionCallback;
+    private VirtualDisplay virtualDisplay;
+    private ImageReader imageReader;
+    private HandlerThread worker;
+    private Handler workerHandler;
+
+    private volatile boolean stopped;
+    private volatile int port = MainActivity.DEFAULT_PORT;
+    private volatile boolean allowTap = true;
+    private volatile long lastSentAt;
+    private volatile long framesSent;
+    private volatile long frameErrors;
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        createNotificationChannel();
+        Notification notification = new Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("RoyaleRL capture running")
+            .setContentText("Frames go to the local Termux server (127.0.0.1)")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setOngoing(true)
+            .build();
+        startForeground(NOTIFICATION_ID, notification);
+
+        if (projection != null) {
+            log("Capture already running; ignoring duplicate start");
+            return START_NOT_STICKY;
+        }
+
+        port = intent.getIntExtra(EXTRA_PORT, MainActivity.DEFAULT_PORT);
+        allowTap = intent.getBooleanExtra(EXTRA_ALLOW_TAP, true);
+        int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
+        // The single-argument overload is deprecated on API 33+ but still returns
+        // the value, and it is the only variant that exists on minSdk 26. Using it
+        // keeps the dex free of any framework reference newer than minSdk.
+        @SuppressWarnings("deprecation")
+        Intent token = intent.getParcelableExtra(EXTRA_RESULT_DATA);
+        if (token == null) {
+            log("MediaProjection token missing from intent");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        try {
+            startCapture(resultCode, token);
+        } catch (Exception e) {
+            MainActivity.serviceStopped("Capture service failed: " + e);
+            stopSelf();
+        }
+        return START_NOT_STICKY;
+    }
+
+    private void startCapture(int resultCode, Intent token) throws Exception {
+        MediaProjectionManager manager = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        if (manager == null) throw new IllegalStateException("MediaProjectionManager unavailable");
+        MediaProjection created = manager.getMediaProjection(resultCode, token);
+        if (created == null) throw new IllegalStateException("MediaProjection grant could not be used");
+        projection = created;
+
+        DisplayMetrics metrics = new DisplayMetrics();
+        WindowManager windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        if (windowManager == null || windowManager.getDefaultDisplay() == null) {
+            throw new IllegalStateException("No display to capture");
+        }
+        windowManager.getDefaultDisplay().getRealMetrics(metrics);
+        final int width = metrics.widthPixels;
+        final int height = metrics.heightPixels;
+
+        worker = new HandlerThread("RoyaleRL-frames");
+        worker.start();
+        workerHandler = new Handler(worker.getLooper());
+
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
+        imageReader.setOnImageAvailableListener(reader -> onImageAvailable(reader), workerHandler);
+
+        projectionCallback = new MediaProjection.Callback() {
+            @Override public void onStop() {
+                MainActivity.serviceStopped("MediaProjection stopped by Android or the user");
+                stopSelf();
+            }
+        };
+        created.registerCallback(projectionCallback, workerHandler);
+
+        virtualDisplay = created.createVirtualDisplay(
+            "RoyaleRL-capture", width, height, metrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader.getSurface(), null, workerHandler);
+        if (virtualDisplay == null) throw new IllegalStateException("Could not create the virtual display");
+
+        log("MediaProjection active at " + width + "x" + height
+            + "; target " + TARGET_FPS + " FPS, port " + port + ", taps=" + allowTap);
+    }
+
+    private void onImageAvailable(ImageReader reader) {
+        Image acquired = null;
+        Bitmap padded = null;
+        Bitmap frame = null;
+        try {
+            acquired = reader.acquireLatestImage();
+            if (acquired == null) return;
+            long now = System.currentTimeMillis();
+            if (now - lastSentAt < FRAME_INTERVAL_MS || stopped) return;
+            lastSentAt = now;
+
+            Image.Plane plane = acquired.getPlanes()[0];
+            int pixelStride = plane.getPixelStride();
+            int paddedWidth = plane.getRowStride() / pixelStride;
+            padded = Bitmap.createBitmap(paddedWidth, acquired.getHeight(), Bitmap.Config.ARGB_8888);
+            padded.copyPixelsFromBuffer(plane.getBuffer());
+            frame = paddedWidth == acquired.getWidth()
+                ? padded
+                : Bitmap.createBitmap(padded, 0, 0, acquired.getWidth(), acquired.getHeight());
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            frame.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out);
+            byte[] jpeg = out.toByteArray();
+
+            long startedAt = System.currentTimeMillis();
+            byte[] body = Backend.postFrame(port, jpeg, READ_TIMEOUT_MS);
+            long latency = System.currentTimeMillis() - startedAt;
+            framesSent++;
+            JSONObject response = new JSONObject(new String(body, "UTF-8"));
+            logcat("frame_ok fps=" + response.optDouble("fps", 0.0) + " latencyMs=" + latency);
+
+            JSONObject action = response.optJSONObject("action");
+            if (action != null) {
+                log("Decision: card=" + action.optString("card", "?")
+                    + " slot=" + action.optInt("card_slot", -1)
+                    + " grid=" + action.optInt("grid_index", -1)
+                    + " elixir=" + action.optDouble("elixir", 0.0));
+                if (allowTap) {
+                    performAction(action, acquired.getWidth(), acquired.getHeight());
+                } else {
+                    log("Tap suppressed: automatic taps are disabled in the app");
+                }
+            }
+        } catch (Exception e) {
+            frameErrors++;
+            logcat("frame_error " + e);
+            log("Frame/inference error: " + e.getMessage());
+        } finally {
+            if (frame != null && frame != padded && !frame.isRecycled()) frame.recycle();
+            if (padded != null && !padded.isRecycled()) padded.recycle();
+            if (acquired != null) acquired.close();
+        }
+    }
+
+    /**
+     * Backend coordinates use the legacy 565x1007 reference plane; the capture is
+     * the full display, so a uniform scale maps one onto the other.
+     */
+    private void performAction(JSONObject action, int screenWidth, int screenHeight) {
+        int slot = action.optInt("card_slot", -1);
+        JSONArray position = action.optJSONArray("position");
+        if (slot < 0 || slot > 3 || position == null || position.length() < 2) {
+            log("Tap skipped: backend action had no usable slot/position");
+            return;
+        }
+        if (!TapAccessibilityService.isReady()) {
+            log("Decision not tapped: enable the RoyaleRL tap Accessibility service");
+            return;
+        }
+        int[] card = CARD_BOXES[slot];
+        int cardX = (int) ((card[0] + card[2] / 2.0) * screenWidth / REFERENCE_WIDTH);
+        int cardY = (int) ((card[1] + card[3] / 2.0) * screenHeight / REFERENCE_HEIGHT);
+        int targetX = (int) (position.optDouble(0, -1) * screenWidth / REFERENCE_WIDTH);
+        int targetY = (int) (position.optDouble(1, -1) * screenHeight / REFERENCE_HEIGHT);
+        if (cardX < 0 || cardX >= screenWidth || cardY < 0 || cardY >= screenHeight
+            || targetX < 0 || targetX >= screenWidth || targetY < 0 || targetY >= screenHeight) {
+            log("Tap refused: coordinates outside the captured screen");
+            return;
+        }
+        if (!TapAccessibilityService.tap(cardX, cardY)) {
+            log("Card tap dispatch failed");
+            return;
+        }
+        logcat("tap slot=" + slot + " (" + cardX + "," + cardY + ") -> (" + targetX + "," + targetY + ")");
+        new Handler(getMainLooper()).postDelayed(() -> {
+            if (!stopped && !TapAccessibilityService.tap(targetX, targetY)) {
+                log("Placement tap dispatch failed");
+            }
+        }, TAP_GAP_MS);
+    }
+
+    private void logcat(String message) {
+        // High-frequency lines go to logcat only so the on-screen log stays readable.
+        Log.d(TAG, message);
+    }
+
+    private void log(String message) {
+        Log.i(TAG, message);
+        MainActivity activity = MainActivity.instance();
+        if (activity != null) activity.appendLog(message);
+    }
+
+    @Override
+    public void onDestroy() {
+        stopped = true;
+        log("Capture stopping: frames=" + framesSent + " errors=" + frameErrors);
+        if (virtualDisplay != null) { virtualDisplay.release(); virtualDisplay = null; }
+        if (imageReader != null) {
+            imageReader.setOnImageAvailableListener(null, null);
+            imageReader.close();
+            imageReader = null;
+        }
+        if (projection != null) {
+            if (projectionCallback != null) {
+                try { projection.unregisterCallback(projectionCallback); } catch (Exception ignored) { }
+            }
+            try { projection.stop(); } catch (Exception ignored) { }
+        }
+        projectionCallback = null;
+        projection = null;
+        if (worker != null) { worker.quitSafely(); worker = null; }
+        workerHandler = null;
+        super.onDestroy();
+    }
+
+    private void createNotificationChannel() {
+        NotificationChannel channel = new NotificationChannel(
+            CHANNEL_ID, "RoyaleRL capture", NotificationManager.IMPORTANCE_LOW);
+        channel.setDescription("Shown while screen capture sends frames to local inference");
+        NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager != null) manager.createNotificationChannel(channel);
+    }
+}

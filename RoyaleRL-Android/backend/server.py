@@ -1,4 +1,13 @@
-"""Local HTTP bridge from the native MediaProjection app to Termux inference."""
+"""Local HTTP bridge between the native Android app and Termux inference.
+
+Binds to loopback only. Endpoints:
+
+    GET  /health   -> liveness
+    GET  /status   -> models, device, fps, last frame, policy audit, errors
+    POST /start    -> strict CPU load of the original checkpoints + policy audit
+    POST /stop     -> stop accepting frames (models stay in memory)
+    POST /frame    -> one JPEG frame -> state + action
+"""
 from __future__ import annotations
 
 import json
@@ -7,14 +16,26 @@ import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 from .compat import MODEL_DIR
 from .image_processing import FrameProcessor, decode_frame
 from .models import load_card_classifier, load_rl_model
+from .policy_audit import audit_policy
 
 LOG = logging.getLogger("royalerl.android")
 MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+
+def _parse_memavailable_mb(lines):
+    """Return Linux MemAvailable from /proc/meminfo, or None if absent/invalid."""
+    for line in lines:
+        if line.startswith("MemAvailable:"):
+            fields = line.split()
+            try:
+                return round(int(fields[1]) / 1024.0, 1) if len(fields) >= 2 else None
+            except (ValueError, IndexError):
+                return None
+    return None
 
 
 class InferenceService:
@@ -27,9 +48,25 @@ class InferenceService:
         self.running = False
         self.last_frame_at = None
         self.started_at = time.time()
+        self.policy_audit = None
+        self.last_decision = None
+        self.last_state = None
+        self.frames_processed = 0
+        self.frames_rejected = 0
 
     @staticmethod
     def available_ram_mb():
+        # Android's libc implementation of SC_AVPHYS_PAGES may expose only
+        # immediately-free pages and omit reclaimable cache. Linux MemAvailable
+        # is the kernel's estimate of RAM that can be allocated without swapping,
+        # so prefer it and retain sysconf as a portability fallback.
+        try:
+            with open("/proc/meminfo", "r", encoding="ascii") as meminfo:
+                available = _parse_memavailable_mb(meminfo)
+            if available is not None:
+                return available
+        except OSError:
+            pass
         try:
             page_size = os.sysconf("SC_PAGE_SIZE")
             available_pages = os.sysconf("SC_AVPHYS_PAGES")
@@ -37,7 +74,7 @@ class InferenceService:
         except (OSError, ValueError, AttributeError):
             return None
 
-    def load(self):
+    def load(self, run_audit: bool = True):
         with self.lock:
             if self.processor is not None:
                 self.running, self.error = True, None
@@ -47,7 +84,8 @@ class InferenceService:
             available = self.available_ram_mb()
             minimum = float(os.getenv("ROYALERL_MIN_FREE_RAM_MB", "256"))
             if available is not None and available < minimum:
-                self.error = f"Low memory: {available:.0f} MB available; need at least {minimum:.0f} MB free to load models"
+                self.error = (f"Low memory: {available:.0f} MB available; need at least "
+                              f"{minimum:.0f} MB free to load the models")
                 raise MemoryError(self.error)
             try:
                 import torch
@@ -59,18 +97,24 @@ class InferenceService:
                 self.rl_status = "loading original CPU checkpoint"
                 try:
                     rl = load_rl_model(MODEL_DIR / "rl_agent.pt")
-                    self.rl_status = "loaded: rl_agent.pt (CPU)"
+                    self.rl_status = "loaded: rl_agent.pt (strict, CPU)"
                 except Exception as exc:
                     self.rl_status = f"error: {type(exc).__name__}: {exc}"
                     raise
                 self.card_status = "loading original MobileNetV2 checkpoint"
                 try:
                     classifier, names = load_card_classifier(MODEL_DIR / "hand_classifier_best.pth")
-                    self.card_status = "loaded: hand_classifier_best.pth (CPU)"
+                    self.card_status = "loaded: hand_classifier_best.pth (strict, CPU)"
                 except Exception as exc:
                     self.card_status = f"error: {type(exc).__name__}: {exc}"
                     raise
                 self.processor = FrameProcessor(rl, classifier, names)
+                if run_audit:
+                    try:
+                        self.policy_audit = audit_policy(rl)
+                        LOG.warning("Policy audit: %s", self.policy_audit["verdict"])
+                    except Exception as exc:  # the audit must never block startup
+                        self.policy_audit = {"error": f"{type(exc).__name__}: {exc}"}
                 self.running = True
                 LOG.info("Both original model state_dicts loaded strictly on CPU")
             except Exception as exc:
@@ -104,34 +148,44 @@ class InferenceService:
                 self.error = "Out of memory during inference; stopped frame processing to protect Android"
                 raise
             except RuntimeError as exc:
-                if "memory" in str(exc).lower() and ("alloc" in str(exc).lower() or "out of" in str(exc).lower()):
+                text = str(exc).lower()
+                if "memory" in text and ("alloc" in text or "out of" in text):
                     self.running = False
                     self.error = f"CPU inference allocation failed; stopped: {exc}"
                 raise
+            self.frames_processed += 1
+            if action is None:
+                self.frames_rejected += 1
             self.last_frame_at = time.time()
+            self.last_state = state
+            self.last_decision = action
             return {
                 "ok": True,
                 "state": state,
                 "action": action,
                 "fps": round(self.processor.last_fps, 2),
-                "capture_permission": "granted (native app provided frame)",
-            }
+                "cycle_ms": self.processor.last_cycle_ms,
+                "frames": self.frames_processed,
+                "rejected": self.frames_rejected,
+                "capture_permission": "granted (the native app supplied a frame)",
+        }
 
     def snapshot(self):
         with self.lock:
-            memory = None
+            memory_mb = None
             try:
                 import resource
-                memory = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-                # Linux reports KiB; Android Linux does too.
-                memory_mb = round(memory / 1024.0, 1)
-            except Exception:
-                memory_mb = None
-            try:
-                import psutil
-                memory_mb = round(psutil.Process().memory_info().rss / (1024 * 1024), 1)
+                memory_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
             except Exception:
                 pass
+            policy = None
+            if self.policy_audit:
+                policy = {
+                    "state_independent": self.policy_audit.get("state_independent"),
+                    "always_selects": self.policy_audit.get("always_selects"),
+                    "always_selects_decoded": self.policy_audit.get("always_selects_decoded"),
+                    "verdict": self.policy_audit.get("verdict"),
+                }
             return {
                 "service": "RoyaleRL-Android",
                 "running": self.running,
@@ -139,12 +193,19 @@ class InferenceService:
                 "card_model": self.card_status,
                 "device": "CPU only",
                 "fps": round(self.processor.last_fps, 2) if self.processor else 0.0,
+                "cycle_ms": self.processor.last_cycle_ms if self.processor else 0.0,
                 "last_frame_at": self.last_frame_at,
+                "frames": self.frames_processed,
+                "rejected": self.frames_rejected,
                 "memory_mb": memory_mb,
                 "free_ram_mb": self.available_ram_mb(),
                 "error": self.error,
-                "capture": "MediaProjection frames received" if self.last_frame_at else "awaiting native app permission/frame",
-                "enemy_detector": "disabled (incompatible training checkpoint; see README)",
+                "capture": "frames received" if self.last_frame_at else "awaiting native app permission/frame",
+                "window": (self.last_state or {}).get("window"),
+                "last_decision": self.last_decision,
+                "policy": policy,
+                "enemy_detector": "disabled (the checkpoint is a pickled YOLO object, not a state_dict)",
+                "tower_ocr": "unavailable (the original used EasyOCR)",
             }
 
 
@@ -152,10 +213,10 @@ SERVICE = InferenceService()
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "RoyaleRLAndroid/1.0"
+    server_version = "RoyaleRLAndroid/1.1"
 
     def log_message(self, fmt, *args):
-        LOG.info("%s - %s", self.address_string(), fmt % args)
+        LOG.debug("%s - %s", self.address_string(), fmt % args)
 
     def _send(self, status: int, obj: dict):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -167,15 +228,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path.rstrip("/") == "/status":
+        route = self.path.split("?")[0].rstrip("/")
+        if route == "/status":
             self._send(200, SERVICE.snapshot())
-        elif self.path.rstrip("/") == "/health":
+        elif route == "/health":
             self._send(200, {"ok": True, "app": "RoyaleRL-Android"})
         else:
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        route = self.path.rstrip("/")
+        route = self.path.split("?")[0].rstrip("/")
         if route in ("/start", "/stop"):
             try:
                 if route == "/start":
@@ -184,7 +246,8 @@ class Handler(BaseHTTPRequestHandler):
                     SERVICE.stop()
                 self._send(200, SERVICE.snapshot())
             except Exception as exc:
-                self._send(503, {"ok": False, "error": f"{type(exc).__name__}: {exc}", "status": SERVICE.snapshot()})
+                self._send(503, {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                                 "status": SERVICE.snapshot()})
             return
         if route == "/frame":
             try:
@@ -211,7 +274,8 @@ def main():
     host = os.getenv("ROYALERL_HOST", "127.0.0.1")
     port = int(os.getenv("ROYALERL_PORT", "8765"))
     server = ThreadingHTTPServer((host, port), Handler)
-    LOG.info("Listening on http://%s:%d", host, port)
+    LOG.info("Listening on http://%s:%d (loopback only)", host, port)
+    LOG.info("Original models: %s", MODEL_DIR)
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
