@@ -77,22 +77,24 @@ public class TapAccessibilityService extends AccessibilityService {
         return false;
     }
 
-    static boolean tap(int x, int y) {
-        return tap(x, y, null);
-    }
-
-    static boolean tap(int x, int y, AccessibilityService.GestureResultCallback callback) {
+    /** Dispatch card selection and arena placement as one ordered OS gesture. */
+    static boolean tapPair(int cardX, int cardY, int targetX, int targetY, long gapMs,
+                           AccessibilityService.GestureResultCallback callback) {
         TapAccessibilityService service = activeService;
         if (service == null) return false;
-        Path path = new Path();
-        path.moveTo((float) x, (float) y);
+        Path cardPath = new Path();
+        cardPath.moveTo((float) cardX, (float) cardY);
+        Path targetPath = new Path();
+        targetPath.moveTo((float) targetX, (float) targetY);
+        long targetStart = Math.max(gapMs, TAP_DURATION_MS + 40L);
         GestureDescription gesture = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(path, 0, TAP_DURATION_MS))
+            .addStroke(new GestureDescription.StrokeDescription(cardPath, 0, TAP_DURATION_MS))
+            .addStroke(new GestureDescription.StrokeDescription(targetPath, targetStart, TAP_DURATION_MS))
             .build();
         try {
             return service.dispatchGesture(gesture, callback, null);
         } catch (Exception e) {
-            Log.e(TAG, "dispatchGesture failed: " + e);
+            Log.e(TAG, "dispatchGesture for card/placement pair failed: " + e);
             return false;
         }
     }

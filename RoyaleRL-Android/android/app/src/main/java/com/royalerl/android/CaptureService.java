@@ -318,57 +318,30 @@ public class CaptureService extends Service {
             return;
         }
 
-        log("Sending card tap slot=" + slot + " at (" + cardX + "," + cardY
-            + "); placement target (" + targetX + "," + targetY + ")");
-        boolean accepted = TapAccessibilityService.tap(cardX, cardY,
-            new AccessibilityService.GestureResultCallback() {
+        if (!getSharedPreferences("royalerl", MODE_PRIVATE).getBoolean("auto_tap", false)) {
+            lastActionTapResult = "not_permitted";
+            log("Card/placement sequence not sent because automatic taps are off");
+            return;
+        }
+        log("Sending ordered card+placement taps: slot=" + slot
+            + " card=(" + cardX + "," + cardY + ") target=(" + targetX + "," + targetY
+            + ") gap=" + TAP_GAP_MS + "ms");
+        boolean accepted = TapAccessibilityService.tapPair(cardX, cardY, targetX, targetY,
+            TAP_GAP_MS, new AccessibilityService.GestureResultCallback() {
                 @Override public void onCompleted(android.accessibilityservice.GestureDescription gesture) {
-                    new Handler(getMainLooper()).postDelayed(() -> {
-                        if (stopped) {
-                            lastActionTapResult = "failed";
-                            return;
-                        }
-                        if (!getSharedPreferences("royalerl", MODE_PRIVATE)
-                                .getBoolean("auto_tap", false)) {
-                            lastActionTapResult = "not_permitted";
-                            log("Placement tap cancelled because automatic taps were switched off");
-                            return;
-                        }
-                        if (!TapAccessibilityService.isReady()) {
-                            lastActionTapResult = "failed";
-                            log("Placement tap cancelled because Accessibility disconnected");
-                            return;
-                        }
-                        log("Card tap completed; sending placement tap to (" + targetX + "," + targetY + ")");
-                        boolean targetAccepted = TapAccessibilityService.tap(targetX, targetY,
-                            new AccessibilityService.GestureResultCallback() {
-                                @Override public void onCompleted(android.accessibilityservice.GestureDescription placed) {
-                                    lastActionTapResult = "success";
-                                    log("Card and placement gestures completed");
-                                }
-                                @Override public void onCancelled(android.accessibilityservice.GestureDescription placed) {
-                                    lastActionTapResult = "failed";
-                                    log("Placement gesture was cancelled");
-                                }
-                            });
-                        if (!targetAccepted) {
-                            lastActionTapResult = "failed";
-                            log("Placement tap dispatch failed");
-                        } else {
-                            log("Placement tap dispatched; awaiting Android gesture result");
-                        }
-                    }, TAP_GAP_MS);
+                    lastActionTapResult = "success";
+                    log("Android completed both card-selection and placement taps");
                 }
                 @Override public void onCancelled(android.accessibilityservice.GestureDescription gesture) {
                     lastActionTapResult = "failed";
-                    log("Card gesture was cancelled");
+                    log("Android cancelled the card-selection/placement tap sequence");
                 }
             });
         if (!accepted) {
             lastActionTapResult = "failed";
-            log("Card tap dispatch failed");
+            log("Android rejected the card/placement gesture sequence");
         } else {
-            log("Card tap dispatched; waiting before placement");
+            log("Card/placement sequence dispatched; awaiting completion");
         }
     }
 

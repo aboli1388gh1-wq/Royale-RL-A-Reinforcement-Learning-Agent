@@ -106,7 +106,7 @@ python3 tools/android/resolve_refs.py build/outputs/apk/debug/app-debug.apk \
 #    framework references checked: 130 | newer than minSdk 26: 0
 ```
 
-The previously verified debug APK was version 1.4 (versionCode 5). The current source metadata is version 1.6 (versionCode 7) so a rebuilt APK can update it; this new APK has not yet been built or verified in this environment. The app contains only Java bytecode and resources — the Python backend runs in Termux — so backend-only changes do not require an APK rebuild. Automatic taps remain off on each fresh launch. Backend changes must also be pulled into Termux. Because debug signing keys can differ between builds, uninstall the older copy first if Android reports a signature conflict.
+The previously verified debug APK was version 1.4 (versionCode 5). The current source metadata is version 1.7 (versionCode 8) so a rebuilt APK can update it; this new APK has not yet been built or verified in this environment. The app contains only Java bytecode and resources — the Python backend runs in Termux — so backend-only changes do not require an APK rebuild. Automatic taps remain off on each fresh launch. Backend changes must also be pulled into Termux. Because debug signing keys can differ between builds, uninstall the older copy first if Android reports a signature conflict.
 
 ```sh
 cd RoyaleRL-Android/android

@@ -69,8 +69,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v1.6 \
+          gh release create v1.7 \
             RoyaleRL-Android/android/app/build/outputs/apk/debug/app-debug.apk \
             --target "$GITHUB_SHA" \
-            --title "RoyaleRL Android 1.6" \
-            --notes "Android debug APK version 1.6 (versionCode 7). This build includes a slower, fully logged card-then-placement gesture sequence. Physical-device gameplay has not been verified."
+            --title "RoyaleRL Android 1.7" \
+            --notes "Android debug APK version 1.7 (versionCode 8). Card selection and arena placement are dispatched as two ordered strokes in one Accessibility gesture, with visible completion/cancellation logs. Physical-device gameplay has not been verified."
