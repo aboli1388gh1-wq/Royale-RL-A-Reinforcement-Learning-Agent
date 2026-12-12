@@ -50,7 +50,7 @@ public class MainActivity extends Activity {
     private final AtomicBoolean starting = new AtomicBoolean(false);
     private final ArrayDeque<String> logLines = new ArrayDeque<>();
 
-    private TextView modelView, deviceView, captureView, fpsView, errorView, logView, backendView;
+    private TextView modelView, deviceView, captureView, fpsView, decisionView, errorView, logView, backendView;
     private EditText portInput;
     private CheckBox autoTap;
 
@@ -103,6 +103,7 @@ public class MainActivity extends Activity {
         deviceView = statusLine("Inference: CPU only");
         captureView = statusLine("Screen capture: permission not granted");
         fpsView = statusLine("FPS: —   frame: —");
+        decisionView = statusLine("Decision: waiting for first frame");
         errorView = statusLine("Last error: none");
         errorView.setTextColor(0xFF9B1C1C);
         root.addView(backendView, matchWrap());
@@ -110,6 +111,7 @@ public class MainActivity extends Activity {
         root.addView(deviceView, matchWrap());
         root.addView(captureView, matchWrap());
         root.addView(fpsView, matchWrap());
+        root.addView(decisionView, matchWrap());
         root.addView(errorView, matchWrap());
 
         LinearLayout portRow = new LinearLayout(this);
@@ -132,6 +134,9 @@ public class MainActivity extends Activity {
         autoTap = new CheckBox(this);
         autoTap.setText("Send taps with the Accessibility service");
         autoTap.setTextSize(13f);
+        autoTap.setOnCheckedChangeListener((button, checked) ->
+            getSharedPreferences("royalerl", MODE_PRIVATE).edit()
+                .putBoolean("auto_tap", checked).apply());
         root.addView(autoTap, matchWrap());
 
         LinearLayout buttons = new LinearLayout(this);
@@ -373,7 +378,8 @@ public class MainActivity extends Activity {
         if (captureGranted && serviceRunning) capture = "MediaProjection active (frames flowing)";
         captureView.setText("Screen capture: " + capture);
         fpsView.setText("FPS: " + status.fps + "   frame: " + status.lastFrameAgeSec + "s ago"
-            + "   taps: " + TapAccessibilityService.describeState());
+            + "   taps: " + TapAccessibilityService.describeState(this));
+        decisionView.setText(status.decisionSummary);
         if (status.error == null || status.error.isEmpty() || "null".equals(status.error)) {
             errorView.setText("Last error: none");
         } else {
@@ -388,7 +394,7 @@ public class MainActivity extends Activity {
         if (captureGranted && serviceRunning) {
             captureView.setText("Screen capture: active, but backend unreachable");
         }
-        fpsView.setText("FPS: —   frame: —   taps: " + TapAccessibilityService.describeState());
+        fpsView.setText("FPS: —   frame: —   taps: " + TapAccessibilityService.describeState(this));
         setError(e.getClass().getSimpleName() + ": " + e.getMessage());
     }
 

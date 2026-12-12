@@ -291,6 +291,24 @@ def classify_game_screen(frame: Image.Image, mapper: GameWindowMapper | None = N
     return {"state": best[1], "anchor": best[2], "score": round(float(best[0]), 3)}
 
 
+def promote_battle_from_hand(screen_info: dict, hand, confidence,
+                             visual_elixir: int | None) -> dict:
+    """Recover missed battle anchors from hand/elixir evidence, not a guess alone."""
+    visible_cards = sum(card is not None and score >= 0.65
+                        for card, score in zip(hand, confidence))
+    plausible_cards = sum(card is not None and score >= 0.45
+                          for card, score in zip(hand, confidence))
+    if screen_info["state"] in {"MAIN_MENU", "UNKNOWN", "IN_BATTLE"} and visible_cards >= 3:
+        return {"state": "IN_BATTLE", "anchor": "visible_hand", "score": None}
+    if (screen_info["state"] == "UNKNOWN" and plausible_cards >= 2
+            and visual_elixir is not None):
+        # On a phone, the narrow in-battle anchor can be missed after scaling or
+        # UI insets. Require multiple plausible hand cards and a template-confirmed
+        # elixir read before using this weaker signal.
+        return {"state": "IN_BATTLE", "anchor": "visible_hand_and_elixir", "score": None}
+    return screen_info
+
+
 def _count_template_matches(region: np.ndarray, template: np.ndarray, threshold: float = 0.90) -> int:
     scores = _correlate(region, template)
     if scores is None:
@@ -468,10 +486,9 @@ class FrameProcessor:
         # A recognisable hand is an independent in-battle signal when no
         # authoritative result screen was matched (anchor-free synthetic/device
         # frames may otherwise remain UNKNOWN or inherit a menu match).
-        visible_cards = sum(card is not None and score >= 0.65
-                            for card, score in zip(hand, confidence))
-        if screen_info["state"] in {"MAIN_MENU", "UNKNOWN", "IN_BATTLE"} and visible_cards >= 3:
-            screen_info = {"state": "IN_BATTLE", "anchor": "visible_hand", "score": None}
+        screen_info = promote_battle_from_hand(
+            screen_info, hand, confidence, visual_elixir
+        )
         ocr_data, enemies = None, []
         vision_status = {
             "tower_ocr": "unavailable: full original vision dependencies are not loaded",
@@ -542,6 +559,41 @@ class FrameProcessor:
             completed_episode = self.episode_recorder.observe(
                 state, None, previous_action_applied=previous_action_applied
             )
+        if action is not None:
+            state["decision_diagnostics"] = {
+                "status": "action_selected",
+                "reason": action.get("policy_reason", action.get("fallback", "model_action")),
+            }
+        elif state["decision_status"] == "cooldown":
+            remaining = max(0.0, self.action_interval_s - (now - (self.last_decision_at or now)))
+            state["decision_diagnostics"] = {
+                "status": "cooldown",
+                "reason": "action interval; waiting for next decision",
+                "retry_in_seconds": round(remaining, 2),
+            }
+        elif state["screen"] != "IN_BATTLE":
+            state["decision_diagnostics"] = {
+                "status": "not_in_battle",
+                "reason": "battle screen was not recognized",
+                "screen": state["screen"],
+                "screen_anchor": state.get("screen_anchor"),
+            }
+        else:
+            known = [card for card in state.get("hand", []) if card in config.CARD_COSTS]
+            affordable = [card for card in known
+                          if float(state.get("elixir", 0.0)) >= config.CARD_COSTS[card]]
+            if not known:
+                reason = "no recognized cards in hand"
+            elif not affordable:
+                reason = "no recognized card is affordable at detected elixir"
+            else:
+                reason = "policy returned no action despite playable cards"
+            state["decision_diagnostics"] = {
+                "status": "no_legal_action",
+                "reason": reason,
+                "known_cards": known,
+                "affordable_cards": affordable,
+            }
         if completed_episode is not None:
             if self.learner is not None:
                 learning = self.learner.learn_from_game(completed_episode)
