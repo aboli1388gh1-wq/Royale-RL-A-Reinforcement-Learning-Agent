@@ -70,11 +70,13 @@ public class CaptureService extends Service {
 
     private volatile boolean stopped;
     private volatile int port = MainActivity.DEFAULT_PORT;
-    private volatile boolean allowTap = true;
+    private volatile boolean allowTap;
     private volatile String lastActionTapResult = "none";
     private volatile long lastSentAt;
     private volatile long framesSent;
     private volatile long frameErrors;
+    private String lastNoActionSignature = "";
+    private long lastNoActionLoggedAt;
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
@@ -99,7 +101,7 @@ public class CaptureService extends Service {
         }
 
         port = intent.getIntExtra(EXTRA_PORT, MainActivity.DEFAULT_PORT);
-        allowTap = intent.getBooleanExtra(EXTRA_ALLOW_TAP, true);
+        allowTap = intent.getBooleanExtra(EXTRA_ALLOW_TAP, false);
         lastActionTapResult = "none";
         int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
         // The single-argument overload is deprecated on API 33+ but still returns
@@ -187,7 +189,12 @@ public class CaptureService extends Service {
             byte[] jpeg = out.toByteArray();
 
             long startedAt = System.currentTimeMillis();
-            boolean tapAllowed = allowTap && TapAccessibilityService.isReady();
+            // Read the explicit opt-in on every frame: enabling/disabling taps in
+            // the control panel takes effect immediately, without a service restart.
+            allowTap = getSharedPreferences("royalerl", MODE_PRIVATE)
+                .getBoolean("auto_tap", false);
+            boolean accessibilityReady = TapAccessibilityService.isReady();
+            boolean tapAllowed = allowTap && accessibilityReady;
             byte[] body = Backend.postFrame(
                 port, jpeg, READ_TIMEOUT_MS, tapAllowed, lastActionTapResult);
             long latency = System.currentTimeMillis() - startedAt;
@@ -203,13 +210,21 @@ public class CaptureService extends Service {
                 log("Decision: card=" + action.optString("card", "?")
                     + " slot=" + action.optInt("card_slot", -1)
                     + " grid=" + action.optInt("grid_index", -1)
-                    + " elixir=" + action.optDouble("elixir", 0.0));
+                    + " elixir=" + action.optDouble("elixir", 0.0)
+                    + " reason=" + action.optString("policy_reason",
+                        action.optString("fallback", "model_action")));
                 if (tapAllowed) {
                     lastActionTapResult = "pending";
                     performAction(action, acquired.getWidth(), acquired.getHeight(), windowBox);
-                } else {
-                    log("Tap suppressed: automatic taps are disabled or Accessibility is unavailable");
+                } else if (!allowTap) {
+                    log("Tap suppressed: the in-app automatic-tap switch is off");
+                } else if (!accessibilityReady) {
+                    log(TapAccessibilityService.isEnabledInSettings(this)
+                        ? "Tap suppressed: Accessibility is enabled in Settings but its service is not connected"
+                        : "Tap suppressed: RoyaleRL Accessibility is not enabled in Android Settings");
                 }
+            } else if (state != null) {
+                logNoAction(state);
             }
         } catch (Exception e) {
             frameErrors++;
@@ -219,6 +234,32 @@ public class CaptureService extends Service {
             if (frame != null && frame != padded && !frame.isRecycled()) frame.recycle();
             if (padded != null && !padded.isRecycled()) padded.recycle();
             if (acquired != null) acquired.close();
+        }
+    }
+
+    /** Surface why inference did not return a move instead of silently idling. */
+    private void logNoAction(JSONObject state) {
+        JSONObject diagnostics = state.optJSONObject("decision_diagnostics");
+        String status = diagnostics == null
+            ? state.optString("decision_status", "unknown")
+            : diagnostics.optString("status", "unknown");
+        String reason = diagnostics == null
+            ? "no diagnostics from backend"
+            : diagnostics.optString("reason", "unspecified");
+        String hand = String.valueOf(state.optJSONArray("hand"));
+        String confidence = String.valueOf(state.optJSONArray("card_confidence"));
+        String anchor = String.valueOf(state.optJSONObject("screen_anchor"));
+        String signature = status + "|" + reason + "|" + hand + "|"
+            + (int) Math.floor(state.optDouble("elixir", 0.0));
+        long now = System.currentTimeMillis();
+        if (!signature.equals(lastNoActionSignature) || now - lastNoActionLoggedAt >= 10_000L) {
+            lastNoActionSignature = signature;
+            lastNoActionLoggedAt = now;
+            log("No card action: " + status + " — " + reason
+                + "; screen=" + state.optString("screen", "unknown")
+                + "; hand=" + hand + "; confidence=" + confidence
+                + "; elixir=" + state.optDouble("elixir", 0.0)
+                + "; anchor=" + anchor);
         }
     }
 
@@ -285,6 +326,17 @@ public class CaptureService extends Service {
                     new Handler(getMainLooper()).postDelayed(() -> {
                         if (stopped) {
                             lastActionTapResult = "failed";
+                            return;
+                        }
+                        if (!getSharedPreferences("royalerl", MODE_PRIVATE)
+                                .getBoolean("auto_tap", false)) {
+                            lastActionTapResult = "not_permitted";
+                            log("Placement tap cancelled because automatic taps were switched off");
+                            return;
+                        }
+                        if (!TapAccessibilityService.isReady()) {
+                            lastActionTapResult = "failed";
+                            log("Placement tap cancelled because Accessibility disconnected");
                             return;
                         }
                         boolean targetAccepted = TapAccessibilityService.tap(targetX, targetY,

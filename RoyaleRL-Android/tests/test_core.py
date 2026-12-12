@@ -35,7 +35,7 @@ from backend.game_state import GameStateManager  # noqa: E402
 import backend.image_processing as image_processing  # noqa: E402
 from backend.image_processing import (  # noqa: E402
     FrameProcessor, detect_game_window, crop_cards, decode_frame, normalize_frame,
-    read_elixir, classify_game_screen, count_battle_crowns,
+    read_elixir, classify_game_screen, count_battle_crowns, promote_battle_from_hand,
 )
 
 from PIL import Image  # noqa: E402
@@ -157,6 +157,25 @@ class GeometryTests(unittest.TestCase):
 
 
 class AnchorTests(unittest.TestCase):
+    def test_battle_recognition_recovers_from_missing_anchor_with_hand_and_elixir(self):
+        unknown = {"state": "UNKNOWN", "anchor": None, "score": None}
+        recovered = promote_battle_from_hand(
+            unknown, ["knight", "archers", None, None], [0.58, 0.52, 0.2, 0.2], 6
+        )
+        self.assertEqual(recovered["state"], "IN_BATTLE")
+        self.assertEqual(recovered["anchor"], "visible_hand_and_elixir")
+
+    def test_battle_recognition_does_not_guess_without_elixir_or_override_results(self):
+        unknown = {"state": "UNKNOWN", "anchor": None, "score": None}
+        unresolved = promote_battle_from_hand(
+            unknown, ["knight", "archers", None, None], [0.58, 0.52, 0.2, 0.2], None
+        )
+        self.assertEqual(unresolved["state"], "UNKNOWN")
+        result = {"state": "POST_BATTLE", "anchor": "ok_anchor.PNG", "score": 0.9}
+        self.assertIs(promote_battle_from_hand(
+            result, ["knight", "archers", "giant", "musketeer"], [0.9] * 4, 8
+        ), result)
+
     def test_finds_the_battle_button_anchor(self):
         # A real 1080x2400 phone screenshot: the game area is 1080x1924 at the
         # legacy 565x1007 aspect ratio, pushed down 78 px by the status bar.
@@ -591,6 +610,8 @@ class DecisionCycleTests(unittest.TestCase):
         self.assertEqual(state["hand"], ["archers", "knight", "giant", "musketeer"])
         self.assertEqual(state["screen"], "IN_BATTLE")
         self.assertIn("window", state)
+        self.assertEqual(state["decision_diagnostics"]["status"],
+                         "action_selected" if action is not None else "no_legal_action")
         self.assertGreater(processor.last_cycle_ms, 0)
         # The shipped policy always selects index 712 = slot 1, grid 172.
         if action is not None:
@@ -633,6 +654,8 @@ class DecisionCycleTests(unittest.TestCase):
             Image.new("RGB", legacy_config.REFERENCE_RESOLUTION, (8, 8, 8)))
         self.assertTrue(all(card is None for card in state["hand"]))
         self.assertIsNone(action)
+        self.assertEqual(state["decision_diagnostics"]["status"], "not_in_battle")
+        self.assertIn("battle screen", state["decision_diagnostics"]["reason"])
 
 
 class HttpBridgeTests(unittest.TestCase):
@@ -700,6 +723,8 @@ class HttpBridgeTests(unittest.TestCase):
         self.assertIsNotNone(body["last_frame_at"])
         self.assertEqual(body["learning"]["replay_size"], 0)
         self.assertEqual(body["learning"]["epsilon"], 1.0)
+        self.assertEqual(body["last_state"]["decision_status"], "action_selected")
+        self.assertEqual(body["last_state"]["decision_diagnostics"]["status"], "action_selected")
 
         status, body = self._request("POST", "/stop", data=b"")
         self.assertEqual(status, 200)

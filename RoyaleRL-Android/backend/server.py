@@ -257,6 +257,13 @@ class InferenceService:
                 "capture": "frames received" if self.last_frame_at else "awaiting native app permission/frame",
                 "window": (self.last_state or {}).get("window"),
                 "last_decision": self.last_decision,
+                "last_state": ({
+                    key: (self.last_state or {}).get(key)
+                    for key in (
+                        "screen", "hand", "card_confidence", "elixir", "elixir_source",
+                        "screen_anchor", "decision_status", "decision_diagnostics", "window",
+                    )
+                } if self.last_state else None),
                 "tap_permission_enabled": self.tap_permission_enabled,
                 "previous_action_result_received": self.previous_action_result_received,
                 "learning": {

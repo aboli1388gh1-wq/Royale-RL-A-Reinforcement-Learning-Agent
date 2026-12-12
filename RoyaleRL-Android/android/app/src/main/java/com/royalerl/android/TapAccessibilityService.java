@@ -2,6 +2,7 @@ package com.royalerl.android;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.content.ComponentName;
 import android.content.Context;
 import android.graphics.Path;
 import android.provider.Settings;
@@ -54,20 +55,24 @@ public class TapAccessibilityService extends AccessibilityService {
         return activeService != null;
     }
 
-    static String describeState() {
-        return isReady() ? "Accessibility ready" : "Accessibility off";
+    static String describeState(Context context) {
+        if (isReady()) return "Accessibility connected";
+        return isEnabledInSettings(context)
+            ? "enabled in Settings; service disconnected"
+            : "Accessibility off in Settings";
     }
 
-    /** True when the user has enabled this service in Android settings. */
+    /** True when Android's enabled-service list contains this exact component. */
     static boolean isEnabledInSettings(Context context) {
-        String expected = context.getPackageName() + "/" + TapAccessibilityService.class.getName();
+        ComponentName expected = new ComponentName(context, TapAccessibilityService.class);
         String enabled = Settings.Secure.getString(
             context.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
         if (enabled == null) return false;
         TextUtils.SimpleStringSplitter splitter = new TextUtils.SimpleStringSplitter(':');
         splitter.setString(enabled);
         while (splitter.hasNext()) {
-            if (splitter.next().equalsIgnoreCase(expected)) return true;
+            ComponentName actual = ComponentName.unflattenFromString(splitter.next());
+            if (expected.equals(actual)) return true;
         }
         return false;
     }
