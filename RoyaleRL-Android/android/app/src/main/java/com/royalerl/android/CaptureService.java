@@ -49,7 +49,7 @@ public class CaptureService extends Service {
     private static final long FRAME_INTERVAL_MS = 500L;
     private static final int READ_TIMEOUT_MS = 60_000;
     private static final int JPEG_QUALITY = 80;
-    private static final long TAP_GAP_MS = 220L;
+    private static final long TAP_GAP_MS = 400L;
     private static final double REFERENCE_WIDTH = 565.0;
     private static final double REFERENCE_HEIGHT = 1007.0;
 
@@ -318,8 +318,8 @@ public class CaptureService extends Service {
             return;
         }
 
-        logcat("dispatching tap slot=" + slot + " (" + cardX + "," + cardY
-            + ") -> (" + targetX + "," + targetY + ")");
+        log("Sending card tap slot=" + slot + " at (" + cardX + "," + cardY
+            + "); placement target (" + targetX + "," + targetY + ")");
         boolean accepted = TapAccessibilityService.tap(cardX, cardY,
             new AccessibilityService.GestureResultCallback() {
                 @Override public void onCompleted(android.accessibilityservice.GestureDescription gesture) {
@@ -339,11 +339,12 @@ public class CaptureService extends Service {
                             log("Placement tap cancelled because Accessibility disconnected");
                             return;
                         }
+                        log("Card tap completed; sending placement tap to (" + targetX + "," + targetY + ")");
                         boolean targetAccepted = TapAccessibilityService.tap(targetX, targetY,
                             new AccessibilityService.GestureResultCallback() {
                                 @Override public void onCompleted(android.accessibilityservice.GestureDescription placed) {
                                     lastActionTapResult = "success";
-                                    logcat("card and placement gestures completed");
+                                    log("Card and placement gestures completed");
                                 }
                                 @Override public void onCancelled(android.accessibilityservice.GestureDescription placed) {
                                     lastActionTapResult = "failed";
@@ -353,6 +354,8 @@ public class CaptureService extends Service {
                         if (!targetAccepted) {
                             lastActionTapResult = "failed";
                             log("Placement tap dispatch failed");
+                        } else {
+                            log("Placement tap dispatched; awaiting Android gesture result");
                         }
                     }, TAP_GAP_MS);
                 }
@@ -364,6 +367,8 @@ public class CaptureService extends Service {
         if (!accepted) {
             lastActionTapResult = "failed";
             log("Card tap dispatch failed");
+        } else {
+            log("Card tap dispatched; waiting before placement");
         }
     }
 
