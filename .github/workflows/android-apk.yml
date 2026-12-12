@@ -13,6 +13,8 @@ permissions:
 jobs:
   build-debug-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Check out source
         uses: actions/checkout@v5
@@ -61,3 +63,14 @@ jobs:
           path: RoyaleRL-Android/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish direct APK download
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.5 \
+            RoyaleRL-Android/android/app/build/outputs/apk/debug/app-debug.apk \
+            --target "$GITHUB_SHA" \
+            --title "RoyaleRL Android 1.5" \
+            --notes "Android debug APK version 1.5 (versionCode 6). This build includes live tap-consent handling and decision diagnostics. Physical-device gameplay has not been verified."
